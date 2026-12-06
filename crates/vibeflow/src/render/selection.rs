@@ -28,10 +28,10 @@
 
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::Term;
+
+use crate::session::SessionTerm;
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(500);
 
@@ -113,7 +113,7 @@ impl SelectionTracker {
         point: Point,
         shift_held: bool,
         alt: bool,
-        term: &Term<VoidListener>,
+        term: &SessionTerm,
         now: Instant,
     ) {
         // Click counter — distinguishes single / double / triple clicks.
@@ -156,7 +156,7 @@ impl SelectionTracker {
 
     /// Mouse-drag handler. Updates the current endpoint based on `point`
     /// and re-snaps according to the active mode.
-    pub fn mouse_drag(&mut self, point: Point, term: &Term<VoidListener>) {
+    pub fn mouse_drag(&mut self, point: Point, term: &SessionTerm) {
         let Some(anchor) = self.drag_anchor else {
             return;
         };
@@ -197,7 +197,7 @@ impl SelectionTracker {
     /// range without filtering scrollback, so a subsequent copy retrieves the
     /// invisible history. Selection rectangles for scrollback rows are still
     /// filtered out of rendering by `build_selection_rects`.
-    pub fn select_all(&mut self, term: &Term<VoidListener>) {
+    pub fn select_all(&mut self, term: &SessionTerm) {
         let cols = term.columns();
         let lines = term.screen_lines();
         let history = term.history_size();
@@ -213,10 +213,7 @@ impl SelectionTracker {
 
     /// Yield each cell in the current selection in row-major order.
     /// Returns an empty iterator if no selection.
-    pub fn cells<'a>(
-        &'a self,
-        term: &'a Term<VoidListener>,
-    ) -> Box<dyn Iterator<Item = Point> + 'a> {
+    pub fn cells<'a>(&'a self, term: &'a SessionTerm) -> Box<dyn Iterator<Item = Point> + 'a> {
         let Some(sel) = self.selection else {
             return Box::new(std::iter::empty());
         };
@@ -228,7 +225,7 @@ impl SelectionTracker {
 
     /// Materialize the selection as a `String`. Returns `None` if there's
     /// no selection. Used by `Ctrl+Shift+C`.
-    pub fn text(&self, term: &Term<VoidListener>) -> Option<String> {
+    pub fn text(&self, term: &SessionTerm) -> Option<String> {
         let sel = self.selection?;
         let mut out = String::new();
         let cells_iter: Box<dyn Iterator<Item = Point>> = match sel.mode {
@@ -269,7 +266,7 @@ impl SelectionTracker {
         count
     }
 
-    fn snap_to_mode(&mut self, term: &Term<VoidListener>) {
+    fn snap_to_mode(&mut self, term: &SessionTerm) {
         let Some(sel) = self.selection.as_mut() else {
             return;
         };
@@ -348,13 +345,14 @@ fn cells_in_range(start: Point, end: Point, cols: usize) -> impl Iterator<Item =
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::BellListener;
     use alacritty_terminal::term::test::TermSize;
     use alacritty_terminal::term::{Config as TermConfig, Term};
     use std::time::Instant;
 
-    fn make_term(cols: usize, lines: usize) -> Term<VoidListener> {
+    fn make_term(cols: usize, lines: usize) -> SessionTerm {
         let size = TermSize::new(cols, lines);
-        Term::new(TermConfig::default(), &size, VoidListener)
+        Term::new(TermConfig::default(), &size, BellListener::default())
     }
 
     fn pt(line: i32, col: usize) -> Point {

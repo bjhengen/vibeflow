@@ -144,6 +144,10 @@ RUST_LOG=vibeflow=info ./target/debug/vibeflow
   - Emoji (🎉) renders as monochrome outline or tofu — Stage 7.5 adds
     color emoji.
 - [ ] Run `printf '\007'`. Window briefly tints white (~200 ms).
+- [ ] Run `printf '\033]8;;\007'` (an OSC 8 hyperlink close, terminated
+  with BEL). **No** tint: a BEL that ends an OSC is not a bell (#37).
+- [ ] Run `printf '\033]8;;\033\\'` (the same sequence, terminated with
+  ST). No tint.
 - [ ] Run `printf '\033]1338;state=waiting\007'`. Subtitle changes to
   `waiting` AND renders in **amber** (Stage 6 only changed the text;
   Stage 7 tints it).
