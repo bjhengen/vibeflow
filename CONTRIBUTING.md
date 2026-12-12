@@ -28,6 +28,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+If your change touches `Cargo.lock`, also run `cargo audit --deny unsound --deny yanked`
+(install it once with `cargo install cargo-audit --locked`). CI runs that
+command against `main` once a week, not on each pull request.
+
 Manual smoke-test checklists are in [`docs/TESTING.md`](docs/TESTING.md).
 
 ## Pull requests
