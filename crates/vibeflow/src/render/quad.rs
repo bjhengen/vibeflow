@@ -457,7 +457,7 @@ fn font_attrs_for(
 /// does (Stage 9 fix).
 #[allow(clippy::too_many_arguments)]
 pub fn build_cell_instances(
-    term: &alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener>,
+    term: &crate::session::SessionTerm,
     text_engine: &mut TextEngine,
     cursor: &CursorBlink,
     now: std::time::Instant,
@@ -884,14 +884,14 @@ mod tests {
     fn cursor_fixture(
         content_char: Option<char>,
         cursor_col: usize,
-    ) -> alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener> {
+    ) -> crate::session::SessionTerm {
         use alacritty_terminal::term::test::TermSize;
         use alacritty_terminal::term::{Config, Term};
         use alacritty_terminal::vte::ansi::Handler;
         let mut term = Term::new(
             Config::default(),
             &TermSize::new(10, 3),
-            alacritty_terminal::event::VoidListener,
+            crate::session::BellListener::default(),
         );
         if let Some(c) = content_char {
             term.input(c);
@@ -1045,15 +1045,13 @@ mod tests {
     // ---- INVERSE / HIDDEN / DIM ----------------------------------------------
 
     /// Returns a `Term` with cell flags set on column 0 of the first line.
-    fn flagged_term(
-        flags: alacritty_terminal::term::cell::Flags,
-    ) -> alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener> {
+    fn flagged_term(flags: alacritty_terminal::term::cell::Flags) -> crate::session::SessionTerm {
         use alacritty_terminal::term::test::TermSize;
         use alacritty_terminal::vte::ansi::Handler;
         let mut term = alacritty_terminal::term::Term::new(
             alacritty_terminal::term::Config::default(),
             &TermSize::new(10, 1),
-            alacritty_terminal::event::VoidListener,
+            crate::session::BellListener::default(),
         );
         // Write 'A' at (0, 0).
         term.input('A');

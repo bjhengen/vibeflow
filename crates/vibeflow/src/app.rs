@@ -361,9 +361,7 @@ impl App {
     /// Read-only access to the active tab's [`alacritty_terminal::term::Term`]
     /// for rendering. Returns `None` if there are no tabs.
     #[must_use]
-    pub fn active_term(
-        &self,
-    ) -> Option<&alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener>> {
+    pub fn active_term(&self) -> Option<&crate::session::SessionTerm> {
         self.tabs.get(self.active).map(|t| t.term())
     }
 

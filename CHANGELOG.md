@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Fixed
+
+- **The visual bell no longer flashes for programs that never rang it** (#37). vibeflow looked for the bell by scanning terminal output for the BEL byte, but BEL is also a legal terminator for an OSC sequence, and OSCs that vibeflow passes through to the terminal (OSC 8 hyperlinks, among others) kept theirs. A TUI that closes a hyperlink after every line it draws therefore rang the bell on every repaint, which with the default debounce showed up as a white flash about once a second. The bell now comes from the terminal parser, which reports one only for a BEL it executes as a control character; a BEL that ends an OSC, or sits inside a DCS string, is no longer a bell. A real `printf '\a'` flashes as before.
+
 ## [0.2.1] - 2026-08-26
 
 Three fixes from daily-driver use, all of them the same defect: a blocking I/O call on the UI thread. Two of them froze the entire window permanently. App-only — `vibeflow-protocol` stays `0.1.3` (the OSC 1338 wire format is unchanged).

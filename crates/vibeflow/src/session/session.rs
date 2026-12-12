@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi::Processor;
@@ -64,6 +64,41 @@ const MOTION_QUEUE_WATERMARK: usize = 4 * 1024;
 /// bound. Real typing never approaches 1 MiB; reaching it means the tab's app
 /// stopped reading long ago.
 const MAX_QUEUED_INPUT_BYTES: usize = 1024 * 1024;
+
+/// The event listener each session's `Term` is built with. Its one job is to
+/// remember that the terminal parser rang the bell.
+///
+/// `alacritty_terminal` reports a bell only for a BEL (0x07) that the parser
+/// executes as a control character. A BEL that terminates an OSC sequence, or
+/// one inside a DCS string, is part of that sequence and is not reported —
+/// which is why the bell is taken from here and not from scanning the byte
+/// stream for 0x07 (#37).
+///
+/// Clones share one flag: the `Term` owns one clone and sets the flag, the
+/// session keeps another and reads it. Every other terminal event is ignored,
+/// as it was with the `VoidListener` this replaced.
+#[derive(Clone, Debug, Default)]
+pub struct BellListener {
+    rang: Arc<AtomicBool>,
+}
+
+impl BellListener {
+    /// Report whether the bell rang since the last call, and clear the flag.
+    fn take_rang(&self) -> bool {
+        self.rang.swap(false, Ordering::Relaxed)
+    }
+}
+
+impl EventListener for BellListener {
+    fn send_event(&self, event: Event) {
+        if matches!(event, Event::Bell) {
+            self.rang.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The terminal type every session owns and the renderer reads.
+pub type SessionTerm = Term<BellListener>;
 
 /// Viewport size handed to `Term::new` / `Term::resize` (both are generic
 /// over [`Dimensions`]). `total_lines == screen_lines`: scrollback history is
@@ -219,7 +254,7 @@ pub struct PtySession {
     parser: Processor,
     /// Per-session terminal grid (alacritty_terminal). Source of truth for
     /// what the cell renderer draws.
-    term: Term<VoidListener>,
+    term: SessionTerm,
     /// Per-session state tracker.
     tracker: AiStateTracker,
     /// True until either the child exits or the reader-thread errors out.
@@ -228,9 +263,10 @@ pub struct PtySession {
     /// state changes (default policy = shell binary + state); overridable via
     /// [`Self::set_label`].
     label: TabLabel,
-    /// Set true when a stray BEL byte (0x07) is observed in PassThrough output.
-    /// Drained into a [`SessionEvent::Bell`] at the end of each `poll`.
-    bell_pending: bool,
+    /// Our handle on the listener that `term` was built with. `poll` asks it
+    /// after each chunk whether the terminal parser rang the bell, and turns
+    /// a yes into a [`SessionEvent::Bell`].
+    bell: BellListener,
     /// #10: set by `poll` when it stopped because it hit `MAX_POLL_BYTES` (more
     /// output is queued). The window layer re-wakes immediately so catch-up runs
     /// at full throughput without freezing the main loop on one giant drain.
@@ -387,7 +423,8 @@ impl PtySession {
             scrolling_history: history_lines.max(1),
             ..TermConfig::default()
         };
-        let term = Term::new(term_config, &term_size, VoidListener);
+        let bell = BellListener::default();
+        let term = Term::new(term_config, &term_size, bell.clone());
 
         let label = TabLabel::default_for(argv[0], TabState::default());
 
@@ -408,7 +445,7 @@ impl PtySession {
             tracker: AiStateTracker::new(config),
             alive: true,
             label,
-            bell_pending: false,
+            bell,
             output_pending: false,
             last_poll_bytes: 0,
             selection: crate::render::selection::SelectionTracker::new(),
@@ -564,13 +601,13 @@ impl PtySession {
                                     self.refresh_default_subtitle();
                                     events.push(SessionEvent::StateChanged(self.tracker.state()));
                                 }
+                                // A 0x07 in here is not necessarily a bell: the
+                                // dispatcher forwards OSCs it does not handle
+                                // (OSC 8 hyperlinks, for one) with their BEL
+                                // terminator intact (#37). The parser knows the
+                                // difference and reports a real bell through
+                                // `self.bell`, read below.
                                 for &byte in &bytes {
-                                    // BEL bytes that terminate an OSC sequence are consumed by the
-                                    // OscDispatcher and never reach here; only stray BEL (e.g.
-                                    // `printf '\007'`) surfaces as PassThrough.
-                                    if byte == 0x07 {
-                                        self.bell_pending = true;
-                                    }
                                     self.parser.advance(&mut self.term, byte);
                                 }
                                 // #10: defer to a single coalesced TermUpdated per
@@ -581,8 +618,7 @@ impl PtySession {
                             }
                         }
                     }
-                    if self.bell_pending {
-                        self.bell_pending = false;
+                    if self.bell.take_rang() {
                         events.push(SessionEvent::Bell);
                     }
                 }
@@ -906,7 +942,7 @@ impl PtySession {
 
     /// Read-only access to the per-session `Term` for rendering.
     #[must_use]
-    pub fn term(&self) -> &Term<VoidListener> {
+    pub fn term(&self) -> &SessionTerm {
         &self.term
     }
 
@@ -938,7 +974,7 @@ impl PtySession {
         &mut self,
     ) -> (
         &mut crate::render::selection::SelectionTracker,
-        &Term<VoidListener>,
+        &SessionTerm,
     ) {
         (&mut self.selection, &self.term)
     }
@@ -1570,6 +1606,76 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(got_bell, "no Bell event seen within 2s");
+    }
+
+    /// Run `script` under `/bin/sh` and collect every event up to and
+    /// including `Died`. `Died` is only reported once the reader channel is
+    /// both empty and closed, so the returned list covers all of the child's
+    /// output — which is what makes "no Bell in here" a real assertion and
+    /// not a race with output that has not arrived yet.
+    fn events_until_died(script: &str) -> Vec<SessionEvent> {
+        let mut s =
+            PtySession::spawn(&["/bin/sh", "-c", script], TrackerConfig::default(), 10000).unwrap();
+        let mut seen = Vec::new();
+        let died = wait_until(Duration::from_secs(5), || {
+            seen.extend(s.poll(Instant::now()));
+            seen.iter().any(|ev| matches!(ev, SessionEvent::Died))
+        });
+        assert!(died, "child did not exit within 5s");
+        seen
+    }
+
+    fn rang_bell(events: &[SessionEvent]) -> bool {
+        events.iter().any(|ev| matches!(ev, SessionEvent::Bell))
+    }
+
+    fn updated_term(events: &[SessionEvent]) -> bool {
+        events
+            .iter()
+            .any(|ev| matches!(ev, SessionEvent::TermUpdated))
+    }
+
+    // #37: OSC 8 (hyperlink) is not one of the OSCs vibeflow handles itself,
+    // so the dispatcher forwards it to the terminal with its terminator. A BEL
+    // that terminates an OSC is not a bell.
+    #[test]
+    fn bel_terminated_forwarded_osc_does_not_ring_the_bell() {
+        let events = events_until_died("printf '\\033]8;;\\007hi'");
+        assert!(updated_term(&events), "the child's output never arrived");
+        assert!(
+            !rang_bell(&events),
+            "the BEL that terminates OSC 8 was reported as a bell"
+        );
+    }
+
+    // #37: the same sequence arriving in two reads, split before its
+    // terminator.
+    #[test]
+    fn forwarded_osc_split_across_two_reads_does_not_ring_the_bell() {
+        let events = events_until_died("printf '\\033]8;;'; sleep 0.3; printf '\\007hi'");
+        assert!(updated_term(&events), "the child's output never arrived");
+        assert!(
+            !rang_bell(&events),
+            "the BEL that terminates a split OSC 8 was reported as a bell"
+        );
+    }
+
+    // #37: a BEL inside a DCS string is data for that string, not a bell.
+    #[test]
+    fn bel_inside_dcs_string_does_not_ring_the_bell() {
+        let events = events_until_died("printf '\\033Pq\\007\\033\\\\hi'");
+        assert!(updated_term(&events), "the child's output never arrived");
+        assert!(
+            !rang_bell(&events),
+            "a BEL inside a DCS string was reported as a bell"
+        );
+    }
+
+    // Guard for the #37 fix: a real BEL right after a forwarded OSC still rings.
+    #[test]
+    fn bel_after_forwarded_osc_still_rings_the_bell() {
+        let events = events_until_died("printf '\\033]8;;\\007\\007hi'");
+        assert!(rang_bell(&events), "a real BEL after OSC 8 did not ring");
     }
 
     #[test]

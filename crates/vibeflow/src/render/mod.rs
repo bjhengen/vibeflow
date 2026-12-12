@@ -23,7 +23,7 @@ use winit::window::Window;
 
 fn build_selection_rects(
     selection: &crate::render::selection::SelectionTracker,
-    term: &alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener>,
+    term: &crate::session::SessionTerm,
     cell_w: u32,
     cell_h: u32,
     bar_height_px: u32,
@@ -293,7 +293,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
-        term: Option<&alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener>>,
+        term: Option<&crate::session::SessionTerm>,
         app: &crate::app::App,
         error_banner: &crate::config::error_banner::ErrorBannerState,
         rename_state: Option<&crate::render::tabs::RenameInputState>,
