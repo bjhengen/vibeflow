@@ -4,9 +4,17 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-12
+
+One fix from daily-driver use: the visual bell fired for programs that never rang it. App-only — `vibeflow-protocol` stays `0.1.3` (the OSC 1338 wire format is unchanged).
+
 ### Fixed
 
 - **The visual bell no longer flashes for programs that never rang it** (#37). vibeflow looked for the bell by scanning terminal output for the BEL byte, but BEL is also a legal terminator for an OSC sequence, and OSCs that vibeflow passes through to the terminal (OSC 8 hyperlinks, among others) kept theirs. A TUI that closes a hyperlink after every line it draws therefore rang the bell on every repaint, which with the default debounce showed up as a white flash about once a second. The bell now comes from the terminal parser, which reports one only for a BEL it executes as a control character; a BEL that ends an OSC, or sits inside a DCS string, is no longer a bell. A real `printf '\a'` flashes as before.
+
+### Internal
+
+- `PtySession::term()` now returns `&SessionTerm`, an alias for `Term<BellListener>`; it returned `&Term<VoidListener>` before. The terminal needs a listener to hear the parser's bell, and `BellListener` ignores every other terminal event, as `VoidListener` did. This matters only to code that names the terminal type through the `vibeflow` library target.
 
 ## [0.2.1] - 2026-08-26
 
@@ -228,7 +236,8 @@ Initial public release of the vibeflow terminal — a from-scratch GPU-accelerat
 
 - Splits/panes; in-buffer search; macOS/Windows builds; image protocols (kitty/sixel); plugin layer; telemetry; Python binding; headless GPU snapshot tests; binary signing/notarization; `.deb`/Homebrew/AUR packaging.
 
-[Unreleased]: https://github.com/bjhengen/vibeflow/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/bjhengen/vibeflow/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/bjhengen/vibeflow/releases/tag/v0.2.2
 [0.2.1]: https://github.com/bjhengen/vibeflow/releases/tag/v0.2.1
 [0.2.0]: https://github.com/bjhengen/vibeflow/releases/tag/v0.2.0
 [0.1.7]: https://github.com/bjhengen/vibeflow/releases/tag/v0.1.7
