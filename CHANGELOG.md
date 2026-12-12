@@ -6,11 +6,15 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [0.2.2] - 2026-12-12
 
-One fix from daily-driver use: the visual bell fired for programs that never rang it. App-only — `vibeflow-protocol` stays `0.1.3` (the OSC 1338 wire format is unchanged).
+One fix from daily-driver use, the visual bell firing for programs that never rang it, and a dependency refresh that clears six RustSec advisories from the lockfile. App-only — `vibeflow-protocol` stays `0.1.3` (the OSC 1338 wire format is unchanged).
 
 ### Fixed
 
 - **The visual bell no longer flashes for programs that never rang it** (#37). vibeflow looked for the bell by scanning terminal output for the BEL byte, but BEL is also a legal terminator for an OSC sequence, and OSCs that vibeflow passes through to the terminal (OSC 8 hyperlinks, among others) kept theirs. A TUI that closes a hyperlink after every line it draws therefore rang the bell on every repaint, which with the default debounce showed up as a white flash about once a second. The bell now comes from the terminal parser, which reports one only for a BEL it executes as a control character; a BEL that ends an OSC, or sits inside a DCS string, is no longer a bell. A real `printf '\a'` flashes as before.
+
+### Security
+
+- **Dependency refresh: six RustSec advisories cleared from `Cargo.lock`.** `quick-xml` moves to 0.41 and 0.42 (RUSTSEC-2026-0194, RUSTSEC-2026-0195), `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) and `crossbeam-epoch` to 0.9.21 (RUSTSEC-2026-0204). The same update takes the releases of `anyhow`, `memmap2` and `rustix` that answer unsoundness reports, and replaces three versions their authors have yanked (`pin-project-lite`, `clipboard-win`, and `owned_ttf_parser` together with `ab_glyph`). None of the six was reachable from terminal output. At run time `quick-xml` reads only a theme file that you pass to `--import-colors`, which is refused above 256 KB; `serde_json` is named in the lockfile but is not compiled into vibeflow; and the `crossbeam-epoch` report concerns the `fmt::Pointer` implementation of two of its types, which vibeflow never uses directly (the crate arrives through `rayon` under `cosmic-text`). The lockfile decides what the AppImage and `cargo install --locked` are built from; a plain `cargo install vibeflow` resolves dependencies afresh and already took the fixed versions. `cargo audit` now reports no vulnerabilities; what remains is seven notices about unmaintained crates.
 
 ### Internal
 
