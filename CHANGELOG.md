@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Internal
+
+- **Weekly `cargo audit` in CI.** A new `Audit` workflow checks `Cargo.lock` against the RustSec advisory database every Monday, and can also be started by hand from the Actions tab. It fails on a vulnerability and on a locked version that is reported unsound or has been yanked; notices about unmaintained crates are printed without failing it. Before this the only check was an audit run by hand before publishing, which is how 0.2.2 found its six advisories. The job runs on a schedule and not on every pull request, because a new advisory concerns a dependency and not the change under review. GitHub switches scheduled workflows off in a public repository after 60 days without activity, so `cargo audit` stays a step of the release pre-flight as well.
+
 ## [0.2.2] - 2026-12-12
 
 One fix from daily-driver use, the visual bell firing for programs that never rang it, and a dependency refresh that clears six RustSec advisories from the lockfile. App-only — `vibeflow-protocol` stays `0.1.3` (the OSC 1338 wire format is unchanged).

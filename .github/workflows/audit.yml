@@ -1,0 +1,69 @@
+name: Audit
+
+# Checks Cargo.lock against the RustSec advisory database once a week, so
+# that an advisory against a locked dependency shows up between releases.
+# Before this workflow the only check was a `cargo audit` run by hand before
+# publishing, which is how the 0.2.2 release found six advisories.
+#
+# Why a schedule and not a job in ci.yml: a new advisory is about a
+# dependency, not about the change under review, so a job on every push
+# would turn unrelated pull requests red on the day an advisory is
+# published. The pull_request trigger below fires only when this file
+# changes. It exists so that a change to the job can be tested before it
+# merges, because GitHub runs `schedule` only from the default branch.
+#
+# Two limits to know about:
+#
+#   * GitHub disables scheduled workflows in a public repository after 60
+#     days without repository activity, and vibeflow has had quieter
+#     stretches than that. If the workflow shows as disabled, turn it back on
+#     from the Actions tab or with `gh workflow enable audit.yml`. Because of
+#     this, `cargo audit` stays a step of the release pre-flight as well.
+#   * A failed scheduled run notifies the account that last changed the cron
+#     line below, according to that account's notification settings.
+on:
+  schedule:
+    - cron: '23 7 * * 1'  # Mondays 07:23 UTC
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/audit.yml'
+
+permissions:
+  contents: read
+
+# No RUSTFLAGS here, unlike ci.yml: this job compiles only cargo-audit, and
+# `-D warnings` would fail that build on a lint in someone else's code.
+env:
+  CARGO_TERM_COLOR: always
+  # Matches ci.yml and release.yml: run the bundled JS actions on Node 24.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_AUDIT_VERSION: "0.23.0"
+
+jobs:
+  audit:
+    name: cargo audit (Cargo.lock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable as of 2026-05-24
+
+      - name: Install cargo-audit
+        # A pinned version, and --locked so that it builds with the
+        # dependency versions it was released with. Built from source on
+        # each run and not cached, since the job runs once a week.
+        run: cargo install cargo-audit --locked --version "${CARGO_AUDIT_VERSION}"
+
+      - name: cargo audit
+        # Fails on a vulnerability, which is the default, and also on a
+        # locked version that is reported unsound or has been yanked.
+        # Notices about unmaintained crates are printed without failing the
+        # job: there were seven when this was added, all of them transitive,
+        # and a full `cargo update` did not clear any of them.
+        run: cargo audit --deny unsound --deny yanked
