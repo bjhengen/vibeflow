@@ -320,7 +320,7 @@ pub struct WindowApp {
     clipboard_reader: Option<crate::clipboard::ClipboardReader>,
     /// Proxy for the file-watcher thread to ship `AppUserEvent` back to the
     /// main thread. Cloned and handed to the watcher in `resumed`.
-    proxy: winit::event_loop::EventLoopProxy<crate::config::AppUserEvent>,
+    proxy: Option<winit::event_loop::EventLoopProxy<crate::config::AppUserEvent>>,
     /// Active shortcut table. Replaces the static Stage 8 lookup.
     shortcut_table: crate::keymap::ShortcutTable,
     /// Banner state for config errors (Stage 9). Empty until first reload reports errors.
@@ -875,6 +875,47 @@ impl WindowApp {
         let config_path = crate::config::default_path()
             .unwrap_or_else(|| std::path::PathBuf::from("./vibeflow-config.toml"));
         let (initial_config, initial_errors) = crate::config::Config::load(&config_path);
+        let theme_registry = crate::theme::registry::ThemeRegistry::load(
+            dirs::config_dir()
+                .map(|d| d.join("vibeflow").join("themes"))
+                .unwrap_or_default(),
+        );
+        Self::from_parts(
+            config_path,
+            &initial_config,
+            initial_errors,
+            clipboard,
+            clipboard_reader,
+            theme_registry,
+            Some(proxy),
+        )
+    }
+
+    /// A `WindowApp` for unit tests: no event loop, no display, no config
+    /// file, no themes directory, no system clipboard, and no thread.
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::from_parts(
+            std::path::PathBuf::new(),
+            &crate::config::Config::default_values(),
+            vec![],
+            None,
+            None,
+            crate::theme::registry::ThemeRegistry::new_empty(),
+            None,
+        )
+    }
+
+    /// The struct literal shared by `new` and `new_for_test`.
+    fn from_parts(
+        config_path: std::path::PathBuf,
+        initial_config: &crate::config::Config,
+        initial_errors: Vec<crate::config::ConfigError>,
+        clipboard: Option<crate::clipboard::Clipboard>,
+        clipboard_reader: Option<crate::clipboard::ClipboardReader>,
+        theme_registry: crate::theme::registry::ThemeRegistry,
+        proxy: Option<winit::event_loop::EventLoopProxy<crate::config::AppUserEvent>>,
+    ) -> Self {
         let error_banner = crate::config::error_banner::ErrorBannerState::new(initial_errors);
         // Build the shortcut table from the loaded config so user-bound chords
         // are honored from the moment `new` returns. `apply_config` (in
@@ -913,11 +954,7 @@ impl WindowApp {
             bell_mode: crate::config::BellMode::Visual,
             bell_debounce: std::time::Duration::from_millis(100),
             last_bell_at: None,
-            theme_registry: crate::theme::registry::ThemeRegistry::load(
-                dirs::config_dir()
-                    .map(|d| d.join("vibeflow").join("themes"))
-                    .unwrap_or_default(),
-            ),
+            theme_registry,
             initial_size_reconciled: false,
             about_open: false,
             confirm_close: None,
@@ -1627,10 +1664,11 @@ impl ApplicationHandler<crate::config::AppUserEvent> for WindowApp {
         self.error_banner.update(errors);
 
         // Start the file watcher.
-        let proxy = self.proxy.clone();
-        let path = self.config_path.clone();
-        if let Err(e) = crate::config::watcher::spawn(path, proxy) {
-            tracing::warn!(error = %e, "config watcher failed to start");
+        if let Some(proxy) = self.proxy.clone() {
+            let path = self.config_path.clone();
+            if let Err(e) = crate::config::watcher::spawn(path, proxy) {
+                tracing::warn!(error = %e, "config watcher failed to start");
+            }
         }
 
         if let Err(e) = self.spawn_first_tab() {
@@ -3052,36 +3090,6 @@ mod tests {
         }
     }
 
-    /// Build a `WindowApp` for unit tests, returning `None` on headless
-    /// environments where winit cannot construct an event loop (CI's
-    /// `ubuntu-latest` runner has no DISPLAY). Callers do
-    /// `let Some(mut app) = try_make_test_window_app() else { return; };`
-    /// — the test counts as passing on headless without exercising the
-    /// behaviour. Manual VNC smoke walk + the integration test in
-    /// `tests/cli_version.rs` cover the missing surface area.
-    fn try_make_test_window_app() -> Option<super::WindowApp> {
-        #[cfg(target_os = "linux")]
-        {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            let event_loop =
-                winit::event_loop::EventLoop::<crate::config::AppUserEvent>::with_user_event()
-                    .with_any_thread(true)
-                    .build()
-                    .ok()?;
-            let proxy = event_loop.create_proxy();
-            Some(super::WindowApp::new(proxy))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let event_loop =
-                winit::event_loop::EventLoop::<crate::config::AppUserEvent>::with_user_event()
-                    .build()
-                    .ok()?;
-            let proxy = event_loop.create_proxy();
-            Some(super::WindowApp::new(proxy))
-        }
-    }
-
     #[test]
     fn rename_backspace_deletes_grapheme() {
         let mut rs = rename_state_init("hello", 5);
@@ -3377,9 +3385,7 @@ mod tests {
 
     #[test]
     fn show_about_action_sets_about_open_true() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         // Pre-condition: overlay closed.
         assert!(!app.about_open(), "about_open must start false");
 
@@ -3394,9 +3400,7 @@ mod tests {
     /// branch-cover for the input-capture rule.
     #[test]
     fn escape_while_about_open_closes_overlay() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         app.set_about_open_for_test(true);
         let consumed = app.try_handle_about_keypress_for_test(&winit::keyboard::Key::Named(
             winit::keyboard::NamedKey::Escape,
@@ -3407,9 +3411,7 @@ mod tests {
 
     #[test]
     fn random_key_while_about_open_keeps_overlay_and_is_consumed() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         app.set_about_open_for_test(true);
         let consumed =
             app.try_handle_about_keypress_for_test(&winit::keyboard::Key::Character("a".into()));
@@ -3419,9 +3421,7 @@ mod tests {
 
     #[test]
     fn keypress_when_about_closed_is_not_consumed() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         // about_open stays false (default).
         let consumed =
             app.try_handle_about_keypress_for_test(&winit::keyboard::Key::Character("a".into()));
@@ -3433,9 +3433,7 @@ mod tests {
 
     #[test]
     fn mouse_press_while_about_open_closes_overlay_and_is_consumed() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         app.set_about_open_for_test(true);
         // Press at (100, 100) — anywhere is fine; rule is uniform.
         let consumed = app.try_handle_about_mouse_for_test(
@@ -3455,9 +3453,7 @@ mod tests {
         // Released the OS delivers must NOT be consumed — it falls through
         // to the normal mouse handlers. (Safe because mouse_up without a
         // preceding mouse_down is a no-op for the selection tracker.)
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         let consumed = app.try_handle_about_mouse_for_test(
             winit::event::MouseButton::Left,
             winit::event::ElementState::Released,
@@ -3467,9 +3463,7 @@ mod tests {
 
     #[test]
     fn mouse_event_when_about_closed_is_not_consumed() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         let consumed = app.try_handle_about_mouse_for_test(
             winit::event::MouseButton::Left,
             winit::event::ElementState::Pressed,
@@ -3484,9 +3478,7 @@ mod tests {
 
     #[test]
     fn open_confirm_close_dialog_for_test_sets_field() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         assert!(app.confirm_close().is_none());
         app.open_confirm_close_for_test(ConfirmCloseState::new(Vec::new(), 2));
         assert!(app.confirm_close().is_some());
@@ -3494,18 +3486,14 @@ mod tests {
 
     #[test]
     fn try_consume_confirm_close_keypress_returns_false_when_closed() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         use winit::keyboard::{Key, NamedKey};
         assert!(!app.try_handle_confirm_close_keypress_for_test(&Key::Named(NamedKey::Escape)));
     }
 
     #[test]
     fn esc_dismisses_dialog() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         app.open_confirm_close_for_test(ConfirmCloseState::new(Vec::new(), 2));
         use winit::keyboard::{Key, NamedKey};
         let consumed =
@@ -3519,9 +3507,7 @@ mod tests {
 
     #[test]
     fn tab_cycles_focus_between_buttons() {
-        let Some(mut app) = try_make_test_window_app() else {
-            return;
-        };
+        let mut app = super::WindowApp::new_for_test();
         app.open_confirm_close_for_test(ConfirmCloseState::new(Vec::new(), 2));
         use winit::keyboard::{Key, NamedKey};
         let consumed = app.try_handle_confirm_close_keypress_for_test(&Key::Named(NamedKey::Tab));

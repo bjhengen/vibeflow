@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Internal
 
+- **Eleven window tests now run.** The About-panel and close-confirmation tests each built a winit event loop to get a `WindowApp`, and winit allows one event loop per process, so at most one of them ran per test run and none ran in CI, which has no display; the rest returned early and counted as passed. They now use a constructor that needs no event loop, display or config file, and all eleven run everywhere.
 - **Weekly `cargo audit` in CI.** A new `Audit` workflow checks `Cargo.lock` against the RustSec advisory database every Monday, and can also be started by hand from the Actions tab. It fails on a vulnerability and on a locked version that is reported unsound or has been yanked; notices about unmaintained crates are printed without failing it. Before this the only check was an audit run by hand before publishing, which is how 0.2.2 found its six advisories. The job runs on a schedule and not on every pull request, because a new advisory concerns a dependency and not the change under review. GitHub switches scheduled workflows off in a public repository after 60 days without activity, so `cargo audit` stays a step of the release pre-flight as well.
 
 ## [0.2.2] - 2026-12-12
