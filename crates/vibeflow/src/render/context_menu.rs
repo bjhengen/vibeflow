@@ -179,7 +179,7 @@ pub fn grid_menu(has_selection: bool) -> Vec<MenuItem> {
         },
         MenuItem {
             label: "About vibeflow".to_owned(),
-            shortcut_hint: None,
+            shortcut_hint: Some("Ctrl+Shift+I"),
             action: MenuAction::ShowAbout,
             enabled: true,
             kind: ItemKind::Action,
@@ -677,7 +677,10 @@ mod tests {
         assert_eq!(by_label("Select All").shortcut_hint, Some("Ctrl+Shift+A"));
         assert_eq!(by_label("Clear Buffer").shortcut_hint, None);
         assert_eq!(by_label("Open Config…").shortcut_hint, None);
-        assert_eq!(by_label("About vibeflow").shortcut_hint, None);
+        assert_eq!(
+            by_label("About vibeflow").shortcut_hint,
+            Some("Ctrl+Shift+I")
+        );
     }
 
     // ---- MenuLayout::compute ---------------------------------------------

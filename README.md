@@ -159,7 +159,10 @@ Keybindings (default; configurable):
 | Move tab right | `Ctrl+Shift+PgDn` |
 | Copy | `Ctrl+Shift+C` |
 | Paste | `Ctrl+Shift+V` |
+| About (shows the version) | `Ctrl+Shift+I` |
 | Scrollback up/down | `Shift+PgUp` / `Shift+PgDn` |
+
+To see which version you are running: `vibeflow --version`, or open About (`Ctrl+Shift+I`, or right-click the terminal and choose **About vibeflow**).
 
 ## Protocol
 

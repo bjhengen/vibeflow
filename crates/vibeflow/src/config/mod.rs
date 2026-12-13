@@ -514,6 +514,7 @@ fn default_shortcuts() -> ShortcutBindings {
         (RenameTab, &["ctrl+shift+e", "f2"]),
         (MoveTabLeft, &["ctrl+shift+pageup"]),
         (MoveTabRight, &["ctrl+shift+pagedown"]),
+        (ShowAbout, &["ctrl+shift+i"]),
     ];
     let mut bindings = HashMap::new();
     for (action, specs) in entries {
@@ -571,6 +572,7 @@ fn apply_shortcuts(
         "move_tab_right",
         section.move_tab_right,
     );
+    apply(Shortcut::ShowAbout, "show_about", section.show_about);
     for unknown in section.extra.keys() {
         errors.push(ConfigError::UnknownAction(unknown.clone()));
     }
@@ -917,11 +919,33 @@ mod tests {
     // -- Config::default + load -------------------------------------------
 
     #[test]
-    fn default_values_have_10_shortcut_actions() {
+    fn show_about_is_rebindable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[shortcuts]\nshow_about = [\"ctrl+alt+i\"]\n").unwrap();
+        let (cfg, errors) = Config::load(&path);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            cfg.shortcuts.bindings[&Shortcut::ShowAbout],
+            vec![parse_shortcut("ctrl+alt+i").unwrap()]
+        );
+    }
+
+    #[test]
+    fn show_about_defaults_to_ctrl_shift_i() {
         let cfg = Config::default_values();
-        // 10 actions: NewTab CloseTab NextTab PrevTab RestartTab Copy Paste
-        // RenameTab MoveTabLeft MoveTabRight
-        assert_eq!(cfg.shortcuts.bindings.len(), 10);
+        assert_eq!(
+            cfg.shortcuts.bindings[&Shortcut::ShowAbout],
+            vec![parse_shortcut("ctrl+shift+i").unwrap()]
+        );
+    }
+
+    #[test]
+    fn default_values_have_11_shortcut_actions() {
+        let cfg = Config::default_values();
+        // 11 actions: NewTab CloseTab NextTab PrevTab RestartTab Copy Paste
+        // RenameTab MoveTabLeft MoveTabRight ShowAbout
+        assert_eq!(cfg.shortcuts.bindings.len(), 11);
     }
 
     #[test]

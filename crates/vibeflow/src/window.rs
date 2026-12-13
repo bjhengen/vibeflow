@@ -479,18 +479,7 @@ impl WindowApp {
                         tracing::warn!("xdg-open {} failed: {e}", path.display());
                     });
             }
-            MenuAction::ShowAbout => {
-                // Opening About is mutex-with context menu and rename
-                // overlay: the dispatch path here only fires from an already-
-                // closed menu (activate_focused_menu_item takes the menu
-                // before calling us), so we only need to clear the rename
-                // overlay for completeness. Existing rename logic is
-                // unchanged otherwise.
-                // #9: a modal owns the mouse next — abandon any tab drag.
-                self.abandon_tab_drag();
-                self.about_open = true;
-                self.rename_state = None;
-            }
+            MenuAction::ShowAbout => self.open_about(),
             MenuAction::SetTheme(name) => {
                 let target = target_idx.unwrap_or_else(|| self.app.active());
                 if let Some(s) = self.app.tabs_mut().get_mut(target) {
@@ -552,6 +541,19 @@ impl WindowApp {
         }
     }
 
+    /// Open the About overlay (menu item and `Shortcut::ShowAbout`).
+    ///
+    /// Opening About is mutex-with context menu and rename overlay: the menu
+    /// path only fires from an already-closed menu (activate_focused_menu_item
+    /// takes the menu before calling us), so we only need to clear the rename
+    /// overlay for completeness.
+    fn open_about(&mut self) {
+        // #9: a modal owns the mouse next — abandon any tab drag.
+        self.abandon_tab_drag();
+        self.about_open = true;
+        self.rename_state = None;
+    }
+
     /// v0.1.2 About overlay: handle a `Pressed` key when `about_open == true`.
     /// Returns `true` if the event was consumed (and the caller must
     /// short-circuit further dispatch); `false` when the overlay is closed
@@ -569,6 +571,13 @@ impl WindowApp {
         use winit::keyboard::{Key, NamedKey};
         match key {
             Key::Named(NamedKey::Escape) => {
+                self.about_open = false;
+                true
+            }
+            // #35: the About chord toggles — a second press closes it.
+            _ if self.shortcut_table.lookup(key, self.current_modifiers)
+                == Some(crate::keymap::Shortcut::ShowAbout) =>
+            {
                 self.about_open = false;
                 true
             }
@@ -1212,6 +1221,7 @@ impl WindowApp {
             Shortcut::PrevTab => self.app.cycle_active(-1),
             Shortcut::MoveTabLeft => self.move_active_tab(-1),
             Shortcut::MoveTabRight => self.move_active_tab(1),
+            Shortcut::ShowAbout => self.open_about(),
             Shortcut::RestartTab => {
                 if let Err(e) = self.app.restart_active() {
                     tracing::warn!("restart failed: {e}");
@@ -3381,6 +3391,26 @@ mod tests {
             actual.1 > requested.1,
             "more cols on the larger real window"
         );
+    }
+
+    #[test]
+    fn show_about_shortcut_opens_about() {
+        let mut app = super::WindowApp::new_for_test();
+        app.handle_shortcut(crate::keymap::Shortcut::ShowAbout);
+        assert!(app.about_open);
+    }
+
+    #[test]
+    fn show_about_chord_while_open_closes_it() {
+        let mut app = super::WindowApp::new_for_test();
+        app.handle_shortcut(crate::keymap::Shortcut::ShowAbout);
+        app.current_modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let key = winit::keyboard::Key::Character("I".into());
+        assert!(
+            app.try_consume_about_keypress(&key),
+            "the chord is consumed"
+        );
+        assert!(!app.about_open, "a second press closes About");
     }
 
     #[test]
