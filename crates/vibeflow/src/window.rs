@@ -1,17 +1,17 @@
-//! winit `ApplicationHandler` integration: the [`WindowApp`] type owns the
-//! `Window`, the [`crate::render::Renderer`], and the [`crate::app::App`].
-//! Drives polling, ticking, and event routing on the main thread.
+//! One window: the [`WindowApp`] type owns the `Window`, the
+//! [`crate::render::Renderer`], and the [`crate::app::App`]. The winit
+//! `ApplicationHandler` is [`crate::window_set::WindowSet`], which routes
+//! events here and carries out the [`WindowRequest`]s a window records.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Dimensions; // brings `columns()` / `screen_lines()` into scope
 use anyhow::{Context, Result};
-use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::Window;
 
 use crate::app::App;
 use crate::render::tabs::RenameInputState;
@@ -285,22 +285,38 @@ fn key_to_bytes(
     }
 }
 
-/// User-facing winit application. Implements [`ApplicationHandler`].
+/// What a window asks the top layer to do. Recorded during event handling,
+/// carried out by `WindowSet` after the handler returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowRequest {
+    /// Close this window; its tabs end with it.
+    CloseWindow,
+}
+
+/// Size and place for a window about to be created.
+pub struct NewWindowSpec {
+    pub inner_size: winit::dpi::Size,
+    pub position: Option<winit::dpi::PhysicalPosition<i32>>,
+}
+
+/// One vibeflow window. `WindowSet` (the winit `ApplicationHandler`) owns it
+/// and drives it.
 ///
 /// Lifecycle:
 /// - `new()` builds an empty `App` (no tabs yet) — no winit calls.
-/// - `resumed()` (called once after `event_loop.run_app`) creates the window,
-///   initialises the renderer, and spawns the first tab.
-/// - `window_event(...)` routes user events (close, redraw, resize, keys).
-/// - `about_to_wait(...)` (added in Task 5) drains `App::poll_all` and
-///   `App::tick_all`, logs `SessionEvent`s via tracing, schedules the next
-///   wake-up via `ControlFlow::WaitUntil`.
+/// - `attach()` gives it the OS window and the renderer; `WindowSet` then
+///   applies the config and spawns the first tab.
+/// - `handle_window_event(...)` routes user events (close, redraw, resize, keys).
+/// - `tick(...)` drains `App::poll_all` and `App::tick_all`, logs
+///   `SessionEvent`s via tracing, and returns the next wake-up deadline.
+/// - Anything only the top layer can do (closing the window) is recorded as a
+///   [`WindowRequest`] and collected with `take_requests()`.
 pub struct WindowApp {
-    /// `None` until `resumed` fires for the first time. After that, `Some` for
-    /// the entire process lifetime.
+    /// `None` until `attach` gives it the OS window. After that, `Some` for
+    /// the window's lifetime.
     window: Option<Arc<Window>>,
     /// `None` until window is created and wgpu init succeeds. Wrapped in an
-    /// `Option` so `resumed` can construct it lazily.
+    /// `Option` so `attach` can supply it after construction.
     renderer: Option<Renderer>,
     /// The application core. Holds every tab.
     app: App,
@@ -318,9 +334,9 @@ pub struct WindowApp {
     /// #33: performs clipboard *reads* off the UI thread. Writes still go
     /// through `clipboard` on this thread — they do not block.
     clipboard_reader: Option<crate::clipboard::ClipboardReader>,
-    /// Proxy for the file-watcher thread to ship `AppUserEvent` back to the
-    /// main thread. Cloned and handed to the watcher in `resumed`.
-    proxy: Option<winit::event_loop::EventLoopProxy<crate::config::AppUserEvent>>,
+    /// What this window has asked `WindowSet` to do since the last
+    /// `take_requests`, in order.
+    requests: Vec<WindowRequest>,
     /// Active shortcut table. Replaces the static Stage 8 lookup.
     shortcut_table: crate::keymap::ShortcutTable,
     /// Banner state for config errors (Stage 9). Empty until first reload reports errors.
@@ -354,7 +370,7 @@ pub struct WindowApp {
     /// ~/.config/vibeflow/themes/, refreshed on config reload (T17).
     theme_registry: crate::theme::registry::ThemeRegistry,
     /// Stage 13 follow-up: false until the first `RedrawRequested` reconciles
-    /// the grid to the true `window.inner_size()`. `resumed()` sizes from
+    /// the grid to the true `window.inner_size()`. `WindowSet::resumed` sizes from
     /// `renderer.surface_size()`, which some compositors/VNC report as the
     /// requested size before the real window size is final; this one-shot
     /// reconcile corrects the grid before the first visible frame.
@@ -377,26 +393,21 @@ pub struct WindowApp {
     /// at apply time (same pattern as `bell_mode`, `snap_on_esc`, etc.).
     confirm_on_close: bool,
     /// #19: mirror of `Config.ui.indicator_pulse`. When `false`, a `Waiting`
-    /// tab does NOT tighten `about_to_wait`'s paint cadence to the 100 ms pulse
+    /// tab does NOT tighten `tick`'s paint cadence to the 100 ms pulse
     /// rate (and the indicator renders steady), so a Waiting tab stops driving
     /// full-surface presents — which a software X server (VNC) re-encodes as
     /// full-screen flicker. Default `true` (matches `Ui::default()`).
     indicator_pulse: bool,
-    /// v0.1.3: set by confirm-close intercepts when the user picks "Close
-    /// anyway" via keyboard or mouse. Drained at the top of `window_event`
-    /// — that's the only call site with `ActiveEventLoop` in scope from
-    /// which `event_loop.exit()` can be called.
-    pending_exit: bool,
     /// v0.1.2 perf: timestamp of the most recent `request_redraw()` call from
-    /// either `about_to_wait`'s cadence path or a high-frequency event source
-    /// (PTY `TermUpdated`). Used by `about_to_wait` to schedule the next pulse
+    /// either `tick`'s cadence path or a high-frequency event source
+    /// (PTY `TermUpdated`). Used by `tick` to schedule the next pulse
     /// / blink-boundary paint relative to the most recent actual paint, so we
     /// don't double-paint when an event already drew the new state. Set to a
     /// far-past epoch initially so the first cadence-driven paint fires
     /// promptly.
     last_redraw_request: Instant,
     /// v0.1.2 perf: timestamp of the most recent user input or PTY activity.
-    /// `about_to_wait` tightens its `WaitUntil` cadence to ~8 ms while
+    /// `tick` tightens its wake deadline to ~8 ms while
     /// activity is recent (last 500 ms) so PTY-echo bytes get drained into
     /// the Term and painted promptly (~vsync latency for typing). After
     /// activity quiesces, cadence falls back to the cursor-blink boundary
@@ -468,7 +479,6 @@ impl WindowApp {
                 if !self.app.tabs().is_empty() {
                     self.app.set_active(0);
                 }
-                self.exit_if_no_tabs();
             }
             MenuAction::OpenConfig => {
                 let path = self.config_path.clone();
@@ -494,7 +504,7 @@ impl WindowApp {
     /// through to normal key handling.
     ///
     /// - Esc → dismiss (Cancel)
-    /// - Enter → activate focused button (Cancel = dismiss; CloseAnyway = exit)
+    /// - Enter → activate focused button (Cancel = dismiss; CloseAnyway = confirm)
     /// - Tab / Shift+Tab → cycle focus
     /// - Left / Right → cycle focus
     /// - Bare modifiers → consumed, no action (per lesson_keypress_clears_selection)
@@ -667,9 +677,10 @@ impl WindowApp {
 
     /// v0.1.3 per-tab close amendment: dispatch the confirmed close action
     /// based on the dialog's scope. Clears `self.confirm_close`. For
-    /// `Window` scope this just sets `pending_exit`; for `SingleTab` and
-    /// `OtherTabs` it performs the close directly because we have `App` in
-    /// scope here (unlike the window-close path which needs `ActiveEventLoop`).
+    /// `Window` scope this records [`WindowRequest::CloseWindow`]; for
+    /// `SingleTab` and `OtherTabs` it performs the close directly because we
+    /// have `App` in scope here. A window left with no tabs is closed by
+    /// `WindowSet` after the event.
     fn dispatch_confirm_close_confirm(&mut self) {
         use crate::render::confirm_close::ConfirmCloseScope;
         let Some(state) = self.confirm_close.take() else {
@@ -677,12 +688,11 @@ impl WindowApp {
         };
         match state.scope {
             ConfirmCloseScope::Window => {
-                self.pending_exit = true;
+                self.request(WindowRequest::CloseWindow);
             }
             ConfirmCloseScope::SingleTab { tab_index } => {
                 self.app.close_tab(tab_index);
                 self.context_menu = None;
-                self.exit_if_no_tabs();
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -699,23 +709,10 @@ impl WindowApp {
                     self.app.set_active(0);
                 }
                 self.context_menu = None;
-                self.exit_if_no_tabs();
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
             }
-        }
-    }
-
-    /// v0.1.3 per-tab close amendment closeout (also fixes a v0.1.0 TODO
-    /// left at `App::close_tab` line ~203): when the last tab is closed,
-    /// the app should exit instead of leaving a tabless window. Uses
-    /// `pending_exit` so we don't need `ActiveEventLoop` in scope at the
-    /// call site.
-    fn exit_if_no_tabs(&mut self) {
-        if self.app.tabs().is_empty() {
-            tracing::info!("no tabs remaining; scheduling exit");
-            self.pending_exit = true;
         }
     }
 
@@ -724,7 +721,8 @@ impl WindowApp {
     ///
     /// Logic: only LMB Pressed has effects.
     /// - Inside Cancel button → dismiss.
-    /// - Inside Close-anyway button → set pending_exit (will exit on tick).
+    /// - Inside Close-anyway button → confirm (for the whole window, record
+    ///   [`WindowRequest::CloseWindow`]).
     /// - Inside panel but not on a button → consume, no effect.
     /// - Outside panel → dismiss.
     /// - Any other button or state → consume but no action.
@@ -863,10 +861,12 @@ impl WindowApp {
         self.try_consume_confirm_close_keypress(key)
     }
 
-    /// Build a `WindowApp` with no window and no tabs. Call
-    /// `event_loop.run_app(&mut app)` to drive it.
+    /// No OS window yet. Settings are defaults until `config_reloaded`.
     #[must_use]
-    pub fn new(proxy: winit::event_loop::EventLoopProxy<crate::config::AppUserEvent>) -> Self {
+    pub fn new(
+        config_path: PathBuf,
+        clipboard_reader: Option<crate::clipboard::ClipboardReader>,
+    ) -> Self {
         let clipboard = match crate::clipboard::Clipboard::new() {
             Ok(c) => Some(c),
             Err(e) => {
@@ -874,30 +874,12 @@ impl WindowApp {
                 None
             }
         };
-        let clipboard_reader = match crate::clipboard::ClipboardReader::spawn(proxy.clone()) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                tracing::warn!("could not start the clipboard reader thread: {e}");
-                None
-            }
-        };
-        let config_path = crate::config::default_path()
-            .unwrap_or_else(|| std::path::PathBuf::from("./vibeflow-config.toml"));
-        let (initial_config, initial_errors) = crate::config::Config::load(&config_path);
         let theme_registry = crate::theme::registry::ThemeRegistry::load(
             dirs::config_dir()
                 .map(|d| d.join("vibeflow").join("themes"))
                 .unwrap_or_default(),
         );
-        Self::from_parts(
-            config_path,
-            &initial_config,
-            initial_errors,
-            clipboard,
-            clipboard_reader,
-            theme_registry,
-            Some(proxy),
-        )
+        Self::from_parts(config_path, clipboard, clipboard_reader, theme_registry)
     }
 
     /// A `WindowApp` for unit tests: no event loop, no display, no config
@@ -905,35 +887,44 @@ impl WindowApp {
     #[cfg(test)]
     pub(crate) fn new_for_test() -> Self {
         Self::from_parts(
-            std::path::PathBuf::new(),
-            &crate::config::Config::default_values(),
-            vec![],
+            PathBuf::new(),
             None,
             None,
             crate::theme::registry::ThemeRegistry::new_empty(),
-            None,
         )
     }
 
-    /// The struct literal shared by `new` and `new_for_test`.
+    /// `new_for_test` with `n` tabs, each running `/bin/sh`.
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_tabs(n: usize) -> Self {
+        let mut window = Self::new_for_test();
+        for _ in 0..n {
+            window
+                .app
+                .new_tab(&["/bin/sh"])
+                .expect("spawn /bin/sh for a test tab");
+        }
+        window
+    }
+
+    /// The struct literal shared by `new` and `new_for_test`. A window starts
+    /// from `Config::default_values()` and an empty banner; `WindowSet`
+    /// applies the loaded config with `config_reloaded` once the renderer is
+    /// attached.
     fn from_parts(
-        config_path: std::path::PathBuf,
-        initial_config: &crate::config::Config,
-        initial_errors: Vec<crate::config::ConfigError>,
+        config_path: PathBuf,
         clipboard: Option<crate::clipboard::Clipboard>,
         clipboard_reader: Option<crate::clipboard::ClipboardReader>,
         theme_registry: crate::theme::registry::ThemeRegistry,
-        proxy: Option<winit::event_loop::EventLoopProxy<crate::config::AppUserEvent>>,
     ) -> Self {
-        let error_banner = crate::config::error_banner::ErrorBannerState::new(initial_errors);
-        // Build the shortcut table from the loaded config so user-bound chords
-        // are honored from the moment `new` returns. `apply_config` (in
-        // `resumed`) re-applies once the renderer exists; renderer-dependent
-        // settings (colors, blink, fonts) wait for that.
-        let shortcut_table = build_shortcut_table(&initial_config.shortcuts);
+        let error_banner = crate::config::error_banner::ErrorBannerState::default();
+        // Start from the default bindings; `config_reloaded` replaces them
+        // with the user's once `WindowSet` adds the window.
+        let shortcut_table =
+            build_shortcut_table(&crate::config::Config::default_values().shortcuts);
         // A timestamp far enough in the past that the time-based deadlines
         // (indicator pulse, activity window) read as "already elapsed" at
-        // startup, so the first `about_to_wait` paint fires promptly.
+        // startup, so the first `tick` paint fires promptly.
         // NB: `Instant - Duration` PANICS on underflow, and on Linux `Instant`
         // is anchored at boot — so a plain `Instant::now() - 1h` crashes when
         // vibeflow is launched within an hour of boot. Subtract with a
@@ -949,8 +940,8 @@ impl WindowApp {
             current_modifiers: ModifiersState::empty(),
             cursor_pos: None,
             clipboard,
-            proxy,
             clipboard_reader,
+            requests: Vec::new(),
             shortcut_table,
             error_banner,
             config_path,
@@ -969,16 +960,52 @@ impl WindowApp {
             confirm_close: None,
             confirm_on_close: true, // matches Ui::default()
             indicator_pulse: true,  // matches Ui::default()
-            pending_exit: false,
-            // Far-past epoch ensures the first about_to_wait paint fires promptly.
+            // Far-past epoch ensures the first tick paint fires promptly.
             last_redraw_request: long_ago,
             last_activity_at: long_ago,
         }
     }
 
+    /// Give this window its OS window and renderer.
+    pub fn attach(&mut self, window: Arc<Window>, renderer: Renderer) {
+        self.window = Some(window);
+        self.renderer = Some(renderer);
+    }
+
+    /// Record something only `WindowSet` can do; it is carried out after the
+    /// current event handler returns.
+    pub(crate) fn request(&mut self, request: WindowRequest) {
+        self.requests.push(request);
+    }
+
+    /// The requests recorded since the last call, oldest first. Empties the
+    /// queue.
+    pub fn take_requests(&mut self) -> Vec<WindowRequest> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// True when this window holds no tabs.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.app.tabs().is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn app(&self) -> &App {
+        &self.app
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error_banner_visible(&self) -> bool {
+        self.error_banner.visible()
+    }
+
     /// Spawn the user's shell as the first tab. `$SHELL` if set; otherwise
     /// `/bin/sh`. The path is logged at info level.
-    fn spawn_first_tab(&mut self) -> Result<()> {
+    ///
+    /// # Errors
+    /// Fails when the shell cannot be spawned.
+    pub fn spawn_first_tab(&mut self) -> Result<()> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         tracing::info!(shell = %shell, "spawning first tab");
         self.app
@@ -1154,7 +1181,6 @@ impl WindowApp {
                 if self.context_menu.is_some() {
                     self.context_menu = None;
                 }
-                self.exit_if_no_tabs();
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -1166,14 +1192,14 @@ impl WindowApp {
     /// Resize every session's PTY + grid to the current surface size.
     ///
     /// `PtySession::spawn` defaults to 80×24, which is wrong whenever the window
-    /// is larger. `resumed()` corrects the first tab this way; this helper lets
+    /// is larger. `WindowSet::resumed` corrects the first tab this way; this helper lets
     /// the new-tab paths do the same so a freshly opened tab fills the window
     /// immediately instead of opening narrow and only correcting on the next
     /// `WindowEvent::Resized` (issue #6). No-op until the renderer exists; redraw
     /// is the caller's responsibility. (The `WindowEvent::Resized` handler keeps
     /// its own path: it sizes from the event-authoritative `new_size` and resizes
     /// the renderer first, which `surface_size()` can lag on some compositors/VNC.)
-    fn resize_all_to_window(&mut self) {
+    pub fn resize_all_to_window(&mut self) {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
@@ -1215,7 +1241,6 @@ impl WindowApp {
                 if self.context_menu.is_some() {
                     self.context_menu = None;
                 }
-                self.exit_if_no_tabs();
             }
             Shortcut::NextTab => self.app.cycle_active(1),
             Shortcut::PrevTab => self.app.cycle_active(-1),
@@ -1633,85 +1658,16 @@ impl WindowApp {
     }
 }
 
-impl ApplicationHandler<crate::config::AppUserEvent> for WindowApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            // resumed can fire more than once on some platforms (e.g. when the
-            // app comes back from suspended). For Stage 4 we only construct the
-            // window the first time.
-            return;
-        }
-        let icon = crate::icon::load_icon();
-        if icon.is_none() {
-            tracing::warn!("embedded window icon failed to decode; falling back to OS default");
-        }
-        let window_attrs = Window::default_attributes()
-            .with_title("vibeflow")
-            .with_inner_size(winit::dpi::LogicalSize::new(960, 600))
-            .with_window_icon(icon);
-        let window = match event_loop.create_window(window_attrs) {
-            Ok(w) => Arc::new(w),
-            Err(e) => {
-                tracing::error!(error = %e, "failed to create window");
-                event_loop.exit();
-                return;
-            }
-        };
-        let renderer = match Renderer::new(window.clone()) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(error = ?e, "failed to initialise renderer");
-                event_loop.exit();
-                return;
-            }
-        };
-        self.window = Some(window);
-        self.renderer = Some(renderer);
-
-        // Apply initial config now that renderer is built.
-        let (config, errors) = crate::config::Config::load(&self.config_path);
-        self.apply_config(&config);
-        self.error_banner.update(errors);
-
-        // Start the file watcher.
-        if let Some(proxy) = self.proxy.clone() {
-            let path = self.config_path.clone();
-            if let Err(e) = crate::config::watcher::spawn(path, proxy) {
-                tracing::warn!(error = %e, "config watcher failed to start");
-            }
-        }
-
-        if let Err(e) = self.spawn_first_tab() {
-            tracing::error!(error = ?e, "failed to spawn first tab");
-            event_loop.exit();
-            return;
-        }
-
-        // Resize the freshly-spawned PTY to match the actual window size.
-        // `spawn` defaults to 80×24, which is wrong if the user opened a larger
-        // window. Some compositors don't fire `WindowEvent::Resized` on initial
-        // show, so we don't rely on that to correct the size.
-        self.resize_all_to_window();
-    }
-
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        if self.pending_exit {
-            self.pending_exit = false;
-            tracing::info!("confirm-close dialog accepted; exiting");
-            event_loop.exit();
-            return;
-        }
+impl WindowApp {
+    /// Handle one winit event addressed to this window. Anything only
+    /// `WindowSet` can do is recorded with `request`.
+    pub fn handle_window_event(&mut self, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
                 // Rage-quit: second close-request while dialog open → just exit.
                 if self.confirm_close.is_some() {
                     tracing::info!("close requested while confirm dialog open; exiting");
-                    event_loop.exit();
+                    self.request(WindowRequest::CloseWindow);
                     return;
                 }
                 // Synthesize a transient Ui struct so we don't pull `crate::config`
@@ -1723,7 +1679,7 @@ impl ApplicationHandler<crate::config::AppUserEvent> for WindowApp {
                 };
                 if !self.app.close_needs_confirmation(&ui) {
                     tracing::info!("close requested; no confirmation needed; exiting");
-                    event_loop.exit();
+                    self.request(WindowRequest::CloseWindow);
                     return;
                 }
                 let busy = self.app.busy_tabs();
@@ -1792,8 +1748,8 @@ impl ApplicationHandler<crate::config::AppUserEvent> for WindowApp {
                         renderer.reconfigure();
                     }
                     Err(wgpu::SurfaceError::OutOfMemory) => {
-                        tracing::error!("GPU out of memory; exiting");
-                        event_loop.exit();
+                        tracing::error!("GPU out of memory; closing this window");
+                        self.request(WindowRequest::CloseWindow);
                     }
                     Err(wgpu::SurfaceError::Timeout) => {
                         // Frame took longer than the deadline. Skip this frame
@@ -2569,10 +2525,10 @@ impl ApplicationHandler<crate::config::AppUserEvent> for WindowApp {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    /// Poll and tick every tab, request a paint when one is due, and return
+    /// when this window next needs to wake.
+    pub fn tick(&mut self, now: Instant) -> Instant {
         use crate::session::tracker::TabState;
-
-        let now = Instant::now();
 
         for (idx, ev) in self.app.poll_all(now) {
             self.handle_session_event(idx, ev);
@@ -2639,7 +2595,8 @@ impl ApplicationHandler<crate::config::AppUserEvent> for WindowApp {
         // latency low without holding the event loop in a tight loop on idle.
         const ACTIVE_WINDOW: Duration = Duration::from_millis(500);
         const ACTIVE_WAKE_INTERVAL: Duration = Duration::from_millis(4);
-        let wake_deadline = if self.app.any_output_pending() {
+        // The wake deadline, returned to `WindowSet`.
+        if self.app.any_output_pending() {
             // #10: a poll stopped at the per-poll byte budget with backlog left.
             // Re-wake immediately to finish draining — winit services pending
             // keyboard events between these back-to-back cycles, so a big output
@@ -2651,42 +2608,43 @@ impl ApplicationHandler<crate::config::AppUserEvent> for WindowApp {
             std::cmp::min(active_wake, paint_deadline)
         } else {
             paint_deadline
-        };
-
-        event_loop.set_control_flow(ControlFlow::WaitUntil(wake_deadline));
+        }
     }
 
-    fn user_event(
+    /// Deliver clipboard text to the tab `tab`. Returns `true` when this
+    /// window holds that tab.
+    pub fn deliver_paste(&mut self, tab: crate::session::TabId, text: &str) -> bool {
+        // #33: clipboard text read off the UI thread. Routed by TabId —
+        // the read can take seconds, during which tabs may have been
+        // reordered or closed.
+        let outcome = self.app.paste_into(tab, text);
+        if outcome == crate::app::PasteOutcome::Delivered {
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
+        }
+        outcome != crate::app::PasteOutcome::TabGone
+    }
+
+    /// Apply a newly loaded config and show its errors (none clears the banner).
+    pub fn config_reloaded(
         &mut self,
-        _event_loop: &winit::event_loop::ActiveEventLoop,
-        event: crate::config::AppUserEvent,
+        config: &crate::config::Config,
+        errors: Vec<crate::config::ConfigError>,
     ) {
-        match event {
-            crate::config::AppUserEvent::ClipboardText { tab, text } => {
-                // #33: clipboard text read off the UI thread. Routed by TabId —
-                // the read can take seconds, during which tabs may have been
-                // reordered or closed.
-                if self.app.paste_into(tab, &text) == crate::app::PasteOutcome::Delivered {
-                    if let Some(window) = self.window.as_ref() {
-                        window.request_redraw();
-                    }
-                }
-            }
-            crate::config::AppUserEvent::ConfigReloaded { config, errors } => {
-                tracing::info!(error_count = errors.len(), "config reloaded");
-                self.apply_config(&config);
-                self.error_banner.update(errors);
-                if let Some(window) = self.window.as_ref() {
-                    window.request_redraw();
-                }
-            }
-            crate::config::AppUserEvent::ConfigError(err) => {
-                tracing::warn!(?err, "config error");
-                self.error_banner.update(vec![err]);
-                if let Some(window) = self.window.as_ref() {
-                    window.request_redraw();
-                }
-            }
+        self.apply_config(config);
+        self.error_banner.update(errors);
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    /// Show a config error that came without a new config; the current
+    /// settings stay.
+    pub fn config_error(&mut self, err: crate::config::ConfigError) {
+        self.error_banner.update(vec![err]);
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
         }
     }
 }
@@ -3548,6 +3506,40 @@ mod tests {
         );
         let _ = app.try_handle_confirm_close_keypress_for_test(&Key::Named(NamedKey::Tab));
         assert_eq!(app.confirm_close().unwrap().focus, FocusedButton::Cancel);
+    }
+
+    #[test]
+    fn close_requested_with_no_tabs_records_close_window() {
+        let mut app = super::WindowApp::new_for_test();
+        app.handle_window_event(WindowEvent::CloseRequested);
+        assert_eq!(app.take_requests(), vec![super::WindowRequest::CloseWindow]);
+        assert!(app.take_requests().is_empty(), "taking empties the queue");
+    }
+
+    #[test]
+    fn second_close_request_while_the_dialog_is_open_records_close_window() {
+        let mut app = super::WindowApp::new_for_test();
+        app.open_confirm_close_for_test(ConfirmCloseState::new(vec![], 2));
+        app.handle_window_event(WindowEvent::CloseRequested);
+        assert_eq!(app.take_requests(), vec![super::WindowRequest::CloseWindow]);
+    }
+
+    #[test]
+    fn close_anyway_records_close_window_at_once() {
+        let mut app = super::WindowApp::new_for_test();
+        let mut state = ConfirmCloseState::new(vec![], 2);
+        state.focus = FocusedButton::CloseAnyway;
+        app.open_confirm_close_for_test(state);
+        assert!(app.try_handle_confirm_close_keypress_for_test(&Key::Named(NamedKey::Enter)));
+        assert_eq!(app.take_requests(), vec![super::WindowRequest::CloseWindow]);
+    }
+
+    #[test]
+    fn cancel_records_nothing() {
+        let mut app = super::WindowApp::new_for_test();
+        app.open_confirm_close_for_test(ConfirmCloseState::new(vec![], 2));
+        assert!(app.try_handle_confirm_close_keypress_for_test(&Key::Named(NamedKey::Escape)));
+        assert!(app.take_requests().is_empty());
     }
 
     // ===== #9: TabDragState =====

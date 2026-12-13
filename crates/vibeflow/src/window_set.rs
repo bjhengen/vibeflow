@@ -1,0 +1,395 @@
+//! The top of the GUI: [`WindowSet`] is the winit `ApplicationHandler`. It
+//! owns every [`WindowApp`], routes each event to the window it names, and
+//! after every event carries out what the windows asked for
+//! ([`WindowRequest`]), closes windows left with no tabs, and ends the
+//! program when the last window is gone.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Context;
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::window::{Window, WindowId};
+
+use crate::clipboard::ClipboardReader;
+use crate::config::{AppUserEvent, Config, ConfigError};
+use crate::render::Renderer;
+use crate::session::TabId;
+use crate::window::{NewWindowSpec, WindowApp, WindowRequest};
+
+/// Every open window, plus what is shared between them: the config, the
+/// clipboard reader thread, and (until it starts) the config watcher's proxy.
+pub struct WindowSet {
+    /// Creation order.
+    windows: Vec<(WindowId, WindowApp)>,
+    /// True once the first window was added.
+    started: bool,
+    config_path: PathBuf,
+    /// The latest loaded config.
+    config: Config,
+    /// The latest config errors.
+    config_errors: Vec<ConfigError>,
+    clipboard_reader: Option<ClipboardReader>,
+    /// Taken when the config watcher starts.
+    watcher_proxy: Option<EventLoopProxy<AppUserEvent>>,
+}
+
+impl WindowSet {
+    /// Load the config once and start the clipboard reader thread. No window
+    /// yet: the first one opens in `resumed`.
+    #[must_use]
+    pub fn new(proxy: EventLoopProxy<AppUserEvent>) -> Self {
+        let config_path = crate::config::default_path()
+            .unwrap_or_else(|| PathBuf::from("./vibeflow-config.toml"));
+        let (config, config_errors) = Config::load(&config_path);
+        let clipboard_reader = match ClipboardReader::spawn(proxy.clone()) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!("could not start the clipboard reader thread: {e}");
+                None
+            }
+        };
+        Self {
+            windows: Vec::new(),
+            started: false,
+            config_path,
+            config,
+            config_errors,
+            clipboard_reader,
+            watcher_proxy: Some(proxy),
+        }
+    }
+
+    /// Default config, no reader thread, no proxy.
+    #[cfg(test)]
+    fn new_for_test() -> Self {
+        Self {
+            windows: Vec::new(),
+            started: false,
+            config_path: PathBuf::new(),
+            config: Config::default_values(),
+            config_errors: Vec::new(),
+            clipboard_reader: None,
+            watcher_proxy: None,
+        }
+    }
+
+    /// Apply the latest config and errors to `window`, then keep it.
+    fn add_window(&mut self, id: WindowId, mut window: WindowApp) {
+        window.config_reloaded(&self.config, self.config_errors.clone());
+        self.windows.push((id, window));
+        self.started = true;
+    }
+
+    fn window_mut(&mut self, id: WindowId) -> Option<&mut WindowApp> {
+        self.windows
+            .iter_mut()
+            .find(|(window_id, _)| *window_id == id)
+            .map(|(_, window)| window)
+    }
+
+    #[cfg(test)]
+    fn window_ids(&self) -> Vec<WindowId> {
+        self.windows.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// Hand `event` to the window `id`. An event for a window that is gone is
+    /// ignored.
+    fn dispatch_window_event(&mut self, id: WindowId, event: WindowEvent) {
+        if let Some(window) = self.window_mut(id) {
+            window.handle_window_event(event);
+        }
+    }
+
+    /// Tick every window. Returns the earliest wake deadline, or `None` when
+    /// there are no windows.
+    fn tick_all(&mut self, now: Instant) -> Option<Instant> {
+        self.windows
+            .iter_mut()
+            .map(|(_, window)| window.tick(now))
+            .min()
+    }
+
+    /// Give clipboard text to the window holding `tab`. Returns `false` when
+    /// no window holds it (the tab closed during the read); the text is
+    /// dropped.
+    fn deliver_paste(&mut self, tab: TabId, text: &str) -> bool {
+        self.windows
+            .iter_mut()
+            .any(|(_, window)| window.deliver_paste(tab, text))
+    }
+
+    /// Keep `config` and `errors` as the latest, then apply them to every
+    /// window.
+    fn config_reloaded(&mut self, config: Config, errors: Vec<ConfigError>) {
+        self.config = config;
+        self.config_errors = errors;
+        for (_, window) in &mut self.windows {
+            window.config_reloaded(&self.config, self.config_errors.clone());
+        }
+    }
+
+    /// Keep `err` as the latest errors, then show it in every window.
+    fn config_error(&mut self, err: ConfigError) {
+        self.config_errors = vec![err.clone()];
+        for (_, window) in &mut self.windows {
+            window.config_error(err.clone());
+        }
+    }
+
+    /// Carry out every window's requests, in window order.
+    fn carry_out_requests(&mut self) {
+        let mut to_close = Vec::new();
+        for (id, window) in &mut self.windows {
+            for request in window.take_requests() {
+                match request {
+                    WindowRequest::CloseWindow => to_close.push(*id),
+                }
+            }
+        }
+        // Dropping a window ends its tabs and closes the OS window.
+        self.windows.retain(|(id, _)| !to_close.contains(id));
+    }
+
+    /// Drop every window that has no tabs left.
+    fn close_empty_windows(&mut self) {
+        self.windows.retain(|(_, window)| {
+            if window.is_empty() {
+                tracing::info!("no tabs remaining; closing the window");
+            }
+            !window.is_empty()
+        });
+    }
+
+    /// True once a window was opened and none is left.
+    fn should_exit(&self) -> bool {
+        self.started && self.windows.is_empty()
+    }
+
+    /// The one drain point, run after every event: carry out requests, close
+    /// empty windows, and exit when none is left.
+    fn finish(&mut self, event_loop: &ActiveEventLoop) {
+        self.carry_out_requests();
+        self.close_empty_windows();
+        if self.should_exit() {
+            event_loop.exit();
+        }
+    }
+}
+
+impl ApplicationHandler<AppUserEvent> for WindowSet {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.started {
+            // resumed can fire more than once on some platforms (e.g. when the
+            // app comes back from suspended). We only construct the first
+            // window the first time.
+            return;
+        }
+        let spec = NewWindowSpec {
+            inner_size: winit::dpi::LogicalSize::new(960, 600).into(),
+            position: None,
+        };
+        let (id, window) = match build_window(
+            event_loop,
+            &self.config_path,
+            self.clipboard_reader.clone(),
+            &spec,
+        ) {
+            Ok(built) => built,
+            Err(e) => {
+                tracing::error!(error = ?e, "failed to open the first window");
+                event_loop.exit();
+                return;
+            }
+        };
+        // Applies the config before the first tab spawns, so the tab
+        // inherits the configured defaults.
+        self.add_window(id, window);
+
+        // Start the file watcher.
+        if let Some(proxy) = self.watcher_proxy.take() {
+            let path = self.config_path.clone();
+            if let Err(e) = crate::config::watcher::spawn(path, proxy) {
+                tracing::warn!(error = %e, "config watcher failed to start");
+            }
+        }
+
+        let Some(window) = self.window_mut(id) else {
+            return;
+        };
+        if let Err(e) = window.spawn_first_tab() {
+            tracing::error!(error = ?e, "failed to spawn first tab");
+            event_loop.exit();
+            return;
+        }
+
+        // Resize the freshly-spawned PTY to match the actual window size.
+        // `spawn` defaults to 80×24, which is wrong if the user opened a larger
+        // window. Some compositors don't fire `WindowEvent::Resized` on initial
+        // show, so we don't rely on that to correct the size.
+        window.resize_all_to_window();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.dispatch_window_event(id, event);
+        self.finish(event_loop);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let wake = self.tick_all(Instant::now());
+        self.finish(event_loop);
+        if let Some(wake) = wake {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppUserEvent) {
+        match event {
+            AppUserEvent::ClipboardText { tab, text } => {
+                self.deliver_paste(tab, &text);
+            }
+            AppUserEvent::ConfigReloaded { config, errors } => {
+                tracing::info!(error_count = errors.len(), "config reloaded");
+                self.config_reloaded(*config, errors);
+            }
+            AppUserEvent::ConfigError(err) => {
+                tracing::warn!(?err, "config error");
+                self.config_error(err);
+            }
+        }
+        self.finish(event_loop);
+    }
+}
+
+/// Open an OS window (title "vibeflow", the embedded icon, `spec`'s size and
+/// position), build its renderer, and return a [`WindowApp`] attached to both.
+fn build_window(
+    event_loop: &ActiveEventLoop,
+    config_path: &Path,
+    clipboard_reader: Option<ClipboardReader>,
+    spec: &NewWindowSpec,
+) -> anyhow::Result<(WindowId, WindowApp)> {
+    let icon = crate::icon::load_icon();
+    if icon.is_none() {
+        tracing::warn!("embedded window icon failed to decode; falling back to OS default");
+    }
+    let mut window_attrs = Window::default_attributes()
+        .with_title("vibeflow")
+        .with_inner_size(spec.inner_size)
+        .with_window_icon(icon);
+    if let Some(position) = spec.position {
+        window_attrs = window_attrs.with_position(position);
+    }
+    let window = Arc::new(
+        event_loop
+            .create_window(window_attrs)
+            .context("failed to create window")?,
+    );
+    let renderer = Renderer::new(window.clone()).context("failed to initialise renderer")?;
+    let mut app = WindowApp::new(config_path.to_path_buf(), clipboard_reader);
+    app.attach(window.clone(), renderer);
+    Ok((window.id(), app))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(n: u64) -> WindowId {
+        WindowId::from(n)
+    }
+
+    /// One window per `(id, tab count)`.
+    fn set_with(spec: &[(u64, usize)]) -> WindowSet {
+        let mut set = WindowSet::new_for_test();
+        for &(id, tabs) in spec {
+            set.add_window(win(id), WindowApp::new_for_test_with_tabs(tabs));
+        }
+        set
+    }
+
+    /// The event-loop-free part of `finish`.
+    fn settle(set: &mut WindowSet) -> bool {
+        set.carry_out_requests();
+        set.close_empty_windows();
+        set.should_exit()
+    }
+
+    #[test]
+    fn an_event_for_an_unknown_window_is_ignored() {
+        let mut set = set_with(&[(1, 1)]);
+        set.dispatch_window_event(win(9), WindowEvent::CloseRequested);
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(1)]);
+    }
+
+    #[test]
+    fn closing_one_of_two_windows_keeps_the_other() {
+        let mut set = set_with(&[(1, 1), (2, 1)]);
+        set.window_mut(win(1))
+            .unwrap()
+            .request(WindowRequest::CloseWindow);
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(2)]);
+    }
+
+    #[test]
+    fn closing_the_last_window_means_exit() {
+        let mut set = set_with(&[(1, 1)]);
+        set.window_mut(win(1))
+            .unwrap()
+            .request(WindowRequest::CloseWindow);
+        assert!(settle(&mut set));
+    }
+
+    #[test]
+    fn an_empty_set_before_the_first_window_does_not_exit() {
+        let mut set = WindowSet::new_for_test();
+        assert!(!settle(&mut set));
+    }
+
+    #[test]
+    fn a_window_with_no_tabs_is_closed() {
+        let mut set = set_with(&[(1, 0), (2, 1)]);
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(2)]);
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_window_holding_the_tab() {
+        let mut set = set_with(&[(1, 1), (2, 1)]);
+        let tab = set.window_mut(win(2)).unwrap().app().tabs()[0].id();
+        assert!(set.deliver_paste(tab, "x"));
+        assert!(
+            !set.deliver_paste(TabId(u64::MAX), "x"),
+            "no window holds it: dropped"
+        );
+    }
+
+    #[test]
+    fn config_error_reaches_every_window_and_later_ones() {
+        let mut set = set_with(&[(1, 1), (2, 1)]);
+        set.config_error(ConfigError::IoError("boom".to_owned()));
+        assert!(set.window_mut(win(1)).unwrap().error_banner_visible());
+        assert!(set.window_mut(win(2)).unwrap().error_banner_visible());
+        set.add_window(win(3), WindowApp::new_for_test_with_tabs(1));
+        assert!(set.window_mut(win(3)).unwrap().error_banner_visible());
+    }
+
+    #[test]
+    fn a_clean_reload_clears_the_banner_everywhere() {
+        let mut set = set_with(&[(1, 1), (2, 1)]);
+        set.config_error(ConfigError::IoError("boom".to_owned()));
+        set.config_reloaded(Config::default_values(), vec![]);
+        assert!(!set.window_mut(win(1)).unwrap().error_banner_visible());
+        assert!(!set.window_mut(win(2)).unwrap().error_banner_visible());
+    }
+
+    #[test]
+    fn tick_all_on_an_empty_set_is_none() {
+        assert!(WindowSet::new_for_test().tick_all(Instant::now()).is_none());
+    }
+}

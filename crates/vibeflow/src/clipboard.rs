@@ -143,6 +143,7 @@ pub enum Selection {
 /// write path only takes a short lock to store the data and assert selection
 /// ownership (its own `serve_requests` thread does the serving), so it does not
 /// block and does not contend with a read in flight.
+#[derive(Clone)]
 pub struct ClipboardReader {
     tx: std::sync::mpsc::Sender<(crate::session::TabId, Selection)>,
 }
