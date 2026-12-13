@@ -155,6 +155,10 @@ impl WindowSet {
             }
         }
         for (tab, from, to) in moves {
+            // A tab moved into a window that is about to close would end with it.
+            if to_close.contains(&to) {
+                continue;
+            }
             self.transfer(tab, from, to);
         }
         // Dropping a window ends its tabs and closes the OS window.
@@ -485,5 +489,45 @@ mod tests {
         assert!(set.transfer(tab, win(1), win(2)));
         assert!(set.deliver_paste(tab, "x"));
         assert!(!set.window_mut(win(1)).unwrap().deliver_paste(tab, "x"));
+    }
+
+    #[test]
+    fn a_move_into_a_closing_window_leaves_the_tab_in_its_source() {
+        let mut set = set_with(&[(1, 2), (2, 1)]);
+        let tab = first_tab(&mut set, 1);
+        set.window_mut(win(1))
+            .unwrap()
+            .request(WindowRequest::MoveTabToWindow {
+                tab,
+                target: win(2),
+            });
+        set.window_mut(win(2))
+            .unwrap()
+            .request(WindowRequest::CloseWindow);
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(1)]);
+        assert_eq!(set.window_mut(win(1)).unwrap().app().index_of(tab), Some(0));
+        assert_eq!(tab_count(&mut set, 1), 2);
+    }
+
+    #[test]
+    fn a_move_out_of_a_closing_window_still_happens() {
+        let mut set = set_with(&[(1, 2), (2, 1)]);
+        let tab = first_tab(&mut set, 1);
+        let source = set.window_mut(win(1)).unwrap();
+        source.request(WindowRequest::MoveTabToWindow {
+            tab,
+            target: win(2),
+        });
+        source.request(WindowRequest::CloseWindow);
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(2)]);
+        assert_eq!(tab_count(&mut set, 2), 2);
+        assert!(set
+            .window_mut(win(2))
+            .unwrap()
+            .app()
+            .index_of(tab)
+            .is_some());
     }
 }
