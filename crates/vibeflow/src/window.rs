@@ -1172,6 +1172,13 @@ impl WindowApp {
         }
     }
 
+    /// Pretend the last paint was asked for at `at`, which sets this window's
+    /// next idle paint deadline to `at` + 500 ms.
+    #[cfg(test)]
+    pub(crate) fn set_last_redraw_request_for_test(&mut self, at: Instant) {
+        self.last_redraw_request = at;
+    }
+
     #[cfg(test)]
     pub(crate) fn error_banner_visible(&self) -> bool {
         self.error_banner.visible()
@@ -3854,6 +3861,17 @@ mod tests {
         }
         let session = source.release_tab(id).expect("tab exists");
         assert!(session.selection.current().is_none());
+    }
+
+    #[test]
+    fn releasing_a_tab_commits_a_rename_in_progress_first() {
+        let mut source = super::WindowApp::new_for_test_with_tabs(3);
+        source.start_rename(2);
+        source.rename_state.as_mut().unwrap().buffer = "renamed".to_owned();
+        let first = source.app().tabs()[0].id();
+        source.release_tab(first).expect("tab exists");
+        assert!(source.rename_state.is_none());
+        assert_eq!(source.app().tabs()[1].label().title, "renamed");
     }
 
     #[test]

@@ -532,6 +532,44 @@ mod tests {
         assert!(WindowSet::new_for_test().tick_all(Instant::now()).is_none());
     }
 
+    #[test]
+    fn tick_all_returns_the_earlier_of_two_deadlines() {
+        use std::time::Duration;
+        // No tabs and no OS window, so each deadline is the last paint
+        // request + 500 ms and ticking changes nothing. The earlier deadline
+        // belongs to the second window, so "the first window's" would fail.
+        let now = Instant::now();
+        let mut set = set_with(&[(1, 0), (2, 0)]);
+        set.window_mut(win(1))
+            .unwrap()
+            .set_last_redraw_request_for_test(now + Duration::from_millis(200));
+        set.window_mut(win(2))
+            .unwrap()
+            .set_last_redraw_request_for_test(now);
+        assert_eq!(
+            set.window_mut(win(1)).unwrap().tick(now),
+            now + Duration::from_millis(700)
+        );
+        assert_eq!(
+            set.window_mut(win(2)).unwrap().tick(now),
+            now + Duration::from_millis(500)
+        );
+        assert_eq!(set.tick_all(now), Some(now + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn the_loaded_config_reaches_a_window_added_later() {
+        let mut set = WindowSet::new_for_test();
+        let mut config = Config::default_values();
+        config.ui.confirm_on_close = false;
+        set.config_reloaded(config, vec![]);
+        set.add_window(win(1), WindowApp::new_for_test_with_tabs(2));
+        set.dispatch_window_event(win(1), WindowEvent::CloseRequested);
+        let window = set.window_mut(win(1)).unwrap();
+        assert!(window.confirm_close().is_none(), "no dialog");
+        assert_eq!(window.take_requests(), vec![WindowRequest::CloseWindow]);
+    }
+
     fn first_tab(set: &mut WindowSet, id: u64) -> TabId {
         set.window_mut(win(id)).unwrap().app().tabs()[0].id()
     }
