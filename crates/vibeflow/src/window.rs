@@ -444,13 +444,18 @@ pub struct WindowApp {
 
 /// The OS window title for a window whose active tab shows
 /// `active_tab_title`: `"<title> — vibeflow"`, or plain `"vibeflow"` when the
-/// tab title is empty or only whitespace.
+/// tab title is empty or only whitespace. Control characters are dropped
+/// first: winit's X11 `set_title` panics on a NUL byte.
 #[must_use]
 pub fn window_title_for(active_tab_title: &str) -> String {
-    if active_tab_title.trim().is_empty() {
+    let title: String = active_tab_title
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if title.trim().is_empty() {
         "vibeflow".to_owned()
     } else {
-        format!("{active_tab_title} — vibeflow")
+        format!("{title} — vibeflow")
     }
 }
 
@@ -617,6 +622,7 @@ impl WindowApp {
         self.abandon_tab_drag();
         self.about_open = true;
         self.rename_state = None;
+        self.request_redraw_if_attached();
     }
 
     /// v0.1.2 About overlay: handle a `Pressed` key when `about_open == true`.
@@ -743,6 +749,7 @@ impl WindowApp {
         };
         match state.scope {
             ConfirmCloseScope::Window => {
+                tracing::info!("close dialog accepted; closing this window");
                 self.request(WindowRequest::CloseWindow);
             }
             ConfirmCloseScope::SingleTab { tab_index } => {
@@ -1836,7 +1843,9 @@ impl WindowApp {
             WindowEvent::CloseRequested => {
                 // Rage-quit: second close-request while dialog open → just exit.
                 if self.confirm_close.is_some() {
-                    tracing::info!("close requested while confirm dialog open; exiting");
+                    tracing::info!(
+                        "close requested while confirm dialog open; closing this window"
+                    );
                     self.request(WindowRequest::CloseWindow);
                     return;
                 }
@@ -1848,7 +1857,7 @@ impl WindowApp {
                     ..crate::config::Ui::default()
                 };
                 if !self.app.close_needs_confirmation(&ui) {
-                    tracing::info!("close requested; no confirmation needed; exiting");
+                    tracing::info!("close requested; no confirmation needed; closing this window");
                     self.request(WindowRequest::CloseWindow);
                     return;
                 }
@@ -1861,9 +1870,12 @@ impl WindowApp {
                 );
                 // #9: a modal owns the mouse next — abandon any tab drag.
                 self.abandon_tab_drag();
-                self.confirm_close = Some(crate::render::confirm_close::ConfirmCloseState::new(
-                    busy, tab_count,
-                ));
+                let mut dialog =
+                    crate::render::confirm_close::ConfirmCloseState::new(busy, tab_count);
+                // `other_windows` is refreshed every loop turn by
+                // `WindowSet::sync_titles`.
+                dialog.other_windows_open = !self.other_windows.is_empty();
+                self.confirm_close = Some(dialog);
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -3712,6 +3724,18 @@ mod tests {
         assert!(app.take_requests().is_empty());
     }
 
+    #[test]
+    fn closing_a_window_beside_others_asks_to_close_this_window() {
+        let mut app = super::WindowApp::new_for_test_with_tabs(2);
+        app.set_other_windows(vec![(WindowId::from(2u64), "build".to_owned())]);
+        app.handle_window_event(WindowEvent::CloseRequested);
+        let dialog = app.confirm_close().expect("two tabs open the dialog");
+        assert_eq!(
+            crate::render::confirm_close::title_text(dialog),
+            "Close this window?"
+        );
+    }
+
     // ===== #9: TabDragState =====
 
     #[test]
@@ -3850,6 +3874,12 @@ mod tests {
         assert_eq!(super::window_title_for("   "), "vibeflow");
         let long = "é".repeat(300);
         assert_eq!(super::window_title_for(&long), format!("{long} — vibeflow"));
+    }
+
+    #[test]
+    fn window_title_for_drops_control_characters() {
+        assert_eq!(super::window_title_for("a\0b\x1bc"), "abc — vibeflow");
+        assert_eq!(super::window_title_for("\0\x1b\x07"), "vibeflow");
     }
 
     #[test]

@@ -149,9 +149,14 @@ impl WindowSet {
     /// no window holds it (the tab closed during the read); the text is
     /// dropped.
     fn deliver_paste(&mut self, tab: TabId, text: &str) -> bool {
-        self.windows
+        let delivered = self
+            .windows
             .iter_mut()
-            .any(|(_, window)| window.deliver_paste(tab, text))
+            .any(|(_, window)| window.deliver_paste(tab, text));
+        if !delivered {
+            tracing::debug!("clipboard text arrived for a tab that has closed; dropping it");
+        }
+        delivered
     }
 
     /// Keep `config` and `errors` as the latest, then apply them to every
@@ -219,7 +224,13 @@ impl WindowSet {
     /// and closes the OS window.
     fn close_requested_windows(&mut self) {
         let closing = std::mem::take(&mut self.closing);
-        self.windows.retain(|(id, _)| !closing.contains(id));
+        self.windows.retain(|(id, _)| {
+            let close = closing.contains(id);
+            if close {
+                tracing::info!(window = ?id, "closing a window that asked to close");
+            }
+            !close
+        });
     }
 
     /// Finish a "Move to New Window" once its OS window was (or was not)
@@ -241,32 +252,43 @@ impl WindowSet {
     }
 
     /// Move the live tab `tab` from window `from` to window `to`. Returns
-    /// `false`, with nothing changed, when the windows are the same, `to` does
-    /// not exist, or `from` does not hold the tab. The target is checked
-    /// before the tab leaves the source, so a failed move never strands a tab.
-    /// A source left empty is closed later by `close_empty_windows`.
+    /// `false`, with nothing changed, when the windows are the same, either
+    /// does not exist, or `from` does not hold the tab. Both windows are
+    /// found before the tab leaves the source, and nothing after that can
+    /// fail, so a move never drops a tab. A source left empty is closed later
+    /// by `close_empty_windows`.
     fn transfer(&mut self, tab: TabId, from: WindowId, to: WindowId) -> bool {
-        if from == to || self.window_mut(to).is_none() {
+        let (Some(from_at), Some(to_at)) = (self.position_of(from), self.position_of(to)) else {
+            return false;
+        };
+        if from_at == to_at {
             return false;
         }
-        let Some(session) = self.window_mut(from).and_then(|w| w.release_tab(tab)) else {
+        let Some(session) = self.windows[from_at].1.release_tab(tab) else {
             return false;
         };
-        let Some(target) = self.window_mut(to) else {
-            return false;
-        };
+        let target = &mut self.windows[to_at].1;
         target.adopt_tab(session);
         target.focus_window();
+        tracing::info!(?tab, ?from, ?to, "moved a tab to another window");
         true
+    }
+
+    /// Where the window `id` is in `windows`, or `None` when it is gone.
+    fn position_of(&self, id: WindowId) -> Option<usize> {
+        self.windows
+            .iter()
+            .position(|(window_id, _)| *window_id == id)
     }
 
     /// Drop every window that has no tabs left.
     fn close_empty_windows(&mut self) {
-        self.windows.retain(|(_, window)| {
-            if window.is_empty() {
-                tracing::info!("no tabs remaining; closing the window");
+        self.windows.retain(|(id, window)| {
+            let empty = window.is_empty();
+            if empty {
+                tracing::info!(window = ?id, "no tabs remaining; closing the window");
             }
-            !window.is_empty()
+            !empty
         });
     }
 

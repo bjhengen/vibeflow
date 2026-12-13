@@ -230,6 +230,15 @@ pub fn grid_menu(has_selection: bool) -> Vec<MenuItem> {
     ]
 }
 
+/// Left inset of every row's label, and the right margin of a row that has
+/// no shortcut hint.
+const LABEL_INSET_PX: f32 = 14.0;
+
+/// What a row with a shortcut hint keeps free to the right of its label,
+/// beyond the hint's own width: the hint's 14 px right inset and a 14 px gap
+/// between label and hint.
+const HINT_RESERVE_PAD_PX: f32 = 28.0;
+
 /// Pixel-space rectangle: (x, y, w, h).
 pub type Rect = (f32, f32, f32, f32);
 
@@ -272,7 +281,9 @@ impl MenuLayout {
         window_size: (f32, f32),
     ) -> Self {
         const VPAD: f32 = 8.0;
-        const GUTTER: f32 = 32.0;
+        // What `build_glyphs` needs beside the label and hint text, so the
+        // widest row with a hint is not clipped.
+        const GUTTER: f32 = LABEL_INSET_PX + HINT_RESERVE_PAD_PX;
         const MIN_WIDTH: f32 = 220.0;
         const SEPARATOR_H: f32 = 1.0;
 
@@ -537,13 +548,13 @@ pub fn build_glyphs(
             };
 
         // Label: left-aligned with a 14 px left inset.
-        let label_x = rx + 14.0;
+        let label_x = rx + LABEL_INSET_PX;
         // Max-x clamp: stop before the right edge of the item rect minus a gutter.
         // If there's a hint, reserve enough space for it; otherwise use the full width.
         let hint_reserve = item
             .shortcut_hint
-            .map(|h| h.chars().count() as f32 * cell_w_f + 28.0)
-            .unwrap_or(14.0);
+            .map(|h| h.chars().count() as f32 * cell_w_f + HINT_RESERVE_PAD_PX)
+            .unwrap_or(LABEL_INSET_PX);
         let label_max_x = (rx + rw - hint_reserve).floor() as u32;
 
         crate::render::tabs::push_text_glyphs(
@@ -852,6 +863,40 @@ mod tests {
     }
 
     #[test]
+    fn every_menu_row_fits_its_label_and_hint() {
+        let others = vec![(w(2), "build".to_owned()), (w(3), "x".repeat(40))];
+        let menus = [
+            ("grid menu", grid_menu(true)),
+            ("tab menu, one tab", tab_menu(0, false, 1, &[], &[])),
+            ("tab menu, several tabs", tab_menu(0, true, 3, &[], &[])),
+            (
+                "tab menu, several tabs, two other windows",
+                tab_menu(0, true, 3, &[], &others),
+            ),
+        ];
+        let font = metrics();
+        for (menu, items) in &menus {
+            let layout = MenuLayout::compute(items, font, (10.0, 10.0), (4000.0, 4000.0));
+            let width = layout.bbox.2;
+            for item in items.iter().filter(|i| i.kind == ItemKind::Action) {
+                let label_w = item.label.chars().count() as f32 * font.char_width_px;
+                let needed = match item.shortcut_hint {
+                    Some(hint) => {
+                        let hint_w = hint.chars().count() as f32 * font.char_width_px;
+                        LABEL_INSET_PX + label_w + hint_w + HINT_RESERVE_PAD_PX
+                    }
+                    None => LABEL_INSET_PX + label_w + LABEL_INSET_PX,
+                };
+                assert!(
+                    needed <= width,
+                    "{menu}: {:?} needs {needed} px but the menu is {width} px wide",
+                    item.label
+                );
+            }
+        }
+    }
+
+    #[test]
     fn layout_width_clamps_to_min_220() {
         let layout = MenuLayout::compute(&short_items(), metrics(), (10.0, 10.0), (1000.0, 1000.0));
         let (_, _, w, _) = layout.bbox;
@@ -863,7 +908,7 @@ mod tests {
         let items = long_items();
         let layout = MenuLayout::compute(&items, metrics(), (10.0, 10.0), (1000.0, 1000.0));
         let (_, _, w, _) = layout.bbox;
-        // Wide label is 33 chars × 8 px = 264 px; shortcut hint is 12 chars × 8 = 96; gutter 32 → ~392 px total.
+        // Wide label is 33 chars × 8 px = 264 px; shortcut hint is 12 chars × 8 = 96; gutter 42 → ~402 px total.
         assert!(w > 300.0, "expected wide menu, got {w}");
     }
 

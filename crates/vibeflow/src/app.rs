@@ -338,7 +338,6 @@ impl App {
     /// flight; the text is dropped rather than delivered somewhere else.
     pub fn paste_into(&mut self, id: crate::session::TabId, text: &str) -> PasteOutcome {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id() == id) else {
-            tracing::debug!("clipboard text arrived for a tab that has closed; dropping it");
             return PasteOutcome::TabGone;
         };
         let bracketed = tab
