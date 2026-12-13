@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
-- **Several windows, and moving a tab between them (#27, first stage).** Right-click a tab and choose **Move to New Window** to give it a window of its own, or **Move to Window: …** to send it to another vibeflow window. The session moves as it is: the running program, the scrollback and the tab's status all carry over, and nothing is restarted. A window whose last tab leaves closes; vibeflow exits when its last window closes. Dragging a tab out of the bar is the next stage and is not in this release.
+- **Several windows, and moving a tab between them (#27, first stage).** Right-click a tab and choose **Move to New Window** to give it a window of its own, or **Move to Window: …** to send it to another vibeflow window. The session moves as it is: the running program, the scrollback and the tab's status all carry over, and nothing is restarted. A window whose last tab leaves closes; vibeflow exits when its last window closes. Dragging a tab out of the bar is the next stage and is not in this release. With more than one window open, closing a window asks "Close this window?" and closes only that one.
 - **Window titles name the active tab** (`<tab title> — vibeflow`), so several windows can be told apart in the taskbar and in Alt+Tab.
 - **A shortcut for About (#35).** `Ctrl+Shift+I` opens the About panel, which shows the version; pressing it again closes the panel. Rebind it with `[shortcuts] show_about`. The right-click menu shows the shortcut beside **About vibeflow**. If you already use `Ctrl+Shift+I` for another action, rebind About or turn its shortcut off with `show_about = []`.
 
@@ -14,6 +14,10 @@ All notable changes to this project are documented in this file. The format foll
 
 - **A close takes effect at once.** "Close anyway", and closing a window's last tab, used to take effect at the next window event.
 - **Running out of GPU memory closes the affected window** and leaves any other windows running.
+
+### Fixed
+
+- **Menu rows with a shortcut hint no longer lose their last letter.** The widest such row in each right-click menu was cut by one character ("Rename Ta" for "Rename Tab"). Menus are 10 px wider.
 
 ### Internal
 
