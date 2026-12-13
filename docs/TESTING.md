@@ -407,3 +407,18 @@ RUST_LOG=vibeflow=info ./target/debug/vibeflow
 - [ ] `printf '\x1b]0;TEST\x07'` — tab title still stays `bash`.
 - [ ] Ctrl+Shift+E rename still works — user rename overrides regardless.
 - [ ] Restore `respect_osc_title = true` (or delete the key). Tab titles resume tracking shell OSC 0/2.
+
+## Several windows, stage 1 (#27), and the About shortcut (#35)
+
+- [ ] Three tabs, one running a long command. Note `echo $$` in tab 2. Right-click tab 2, **Move to New Window**. A second window opens offset from the first, same size. In it `echo $$` gives the same number, scrollback is intact, and typing works.
+- [ ] A tab that is amber (waiting) is still amber after it moves.
+- [ ] In the second window, right-click the tab, **Move to Window: …**. It returns to the first window as the last tab, active. The second window closes. vibeflow is still running.
+- [ ] Move a tab out again, make the two windows different sizes, move a tab across. `stty size` in the moved tab matches the window it landed in.
+- [ ] Close a window holding a busy tab by its X. The dialog names only that window's tabs. Cancel keeps it. "Close anyway" closes only that window.
+- [ ] Close the last window. The process is gone.
+- [ ] Edit the config (a colour, or `indicator_pulse`). Both windows change.
+- [ ] Paste into each window. Each paste lands in that window's active tab.
+- [ ] The taskbar shows two different titles.
+- [ ] `Ctrl+Shift+I` opens About with the version; the menu shows the hint.
+- [ ] Regression in one window: reorder by drag, rename, close a busy tab.
+- [ ] Note memory (RSS) with one window and with two, and whether typing in one window is slower while the other is repainting. These are the numbers that decide whether the shared-GPU option is needed.

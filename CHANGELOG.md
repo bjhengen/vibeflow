@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- **Several windows, and moving a tab between them (#27, first stage).** Right-click a tab and choose **Move to New Window** to give it a window of its own, or **Move to Window: …** to send it to another vibeflow window. The session moves as it is: the running program, the scrollback and the tab's status all carry over, and nothing is restarted. A window whose last tab leaves closes; vibeflow exits when its last window closes. Dragging a tab out of the bar is the next stage and is not in this release.
+- **Window titles name the active tab** (`<tab title> — vibeflow`), so several windows can be told apart in the taskbar and in Alt+Tab.
+- **A shortcut for About (#35).** `Ctrl+Shift+I` opens the About panel, which shows the version; pressing it again closes the panel. Rebind it with `[shortcuts] show_about`. The right-click menu shows the shortcut beside **About vibeflow**.
+
+### Changed
+
+- **A close takes effect at once.** "Close anyway", and closing a window's last tab, used to take effect at the next window event.
+- **Running out of GPU memory closes the affected window** and leaves any other windows running.
+
 ### Internal
 
 - **Eleven window tests now run.** The About-panel and close-confirmation tests each built a winit event loop to get a `WindowApp`, and winit allows one event loop per process, so at most one of them ran per test run and none ran in CI, which has no display; the rest returned early and counted as passed. They now use a constructor that needs no event loop, display or config file, and all eleven run everywhere.
