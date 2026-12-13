@@ -143,15 +143,42 @@ impl WindowSet {
     /// Carry out every window's requests, in window order.
     fn carry_out_requests(&mut self) {
         let mut to_close = Vec::new();
+        let mut moves = Vec::new();
         for (id, window) in &mut self.windows {
             for request in window.take_requests() {
                 match request {
                     WindowRequest::CloseWindow => to_close.push(*id),
+                    WindowRequest::MoveTabToWindow { tab, target } => {
+                        moves.push((tab, *id, target));
+                    }
                 }
             }
         }
+        for (tab, from, to) in moves {
+            self.transfer(tab, from, to);
+        }
         // Dropping a window ends its tabs and closes the OS window.
         self.windows.retain(|(id, _)| !to_close.contains(id));
+    }
+
+    /// Move the live tab `tab` from window `from` to window `to`. Returns
+    /// `false`, with nothing changed, when the windows are the same, `to` does
+    /// not exist, or `from` does not hold the tab. The target is checked
+    /// before the tab leaves the source, so a failed move never strands a tab.
+    /// A source left empty is closed later by `close_empty_windows`.
+    fn transfer(&mut self, tab: TabId, from: WindowId, to: WindowId) -> bool {
+        if from == to || self.window_mut(to).is_none() {
+            return false;
+        }
+        let Some(session) = self.window_mut(from).and_then(|w| w.release_tab(tab)) else {
+            return false;
+        };
+        let Some(target) = self.window_mut(to) else {
+            return false;
+        };
+        target.adopt_tab(session);
+        target.focus_window();
+        true
     }
 
     /// Drop every window that has no tabs left.
@@ -391,5 +418,72 @@ mod tests {
     #[test]
     fn tick_all_on_an_empty_set_is_none() {
         assert!(WindowSet::new_for_test().tick_all(Instant::now()).is_none());
+    }
+
+    fn first_tab(set: &mut WindowSet, id: u64) -> TabId {
+        set.window_mut(win(id)).unwrap().app().tabs()[0].id()
+    }
+
+    fn tab_count(set: &mut WindowSet, id: u64) -> usize {
+        set.window_mut(win(id)).unwrap().app().tabs().len()
+    }
+
+    #[test]
+    fn transfer_moves_the_tab_keeps_its_id_and_activates_it() {
+        let mut set = set_with(&[(1, 2), (2, 1)]);
+        let tab = first_tab(&mut set, 1);
+        assert!(set.transfer(tab, win(1), win(2)));
+        assert_eq!(tab_count(&mut set, 1), 1);
+        let target = set.window_mut(win(2)).unwrap().app();
+        assert_eq!(target.tabs().len(), 2);
+        assert_eq!(target.tabs()[1].id(), tab, "appended at the end");
+        assert_eq!(target.active(), 1);
+    }
+
+    #[test]
+    fn transfer_to_a_missing_window_leaves_the_tab_in_place() {
+        let mut set = set_with(&[(1, 2)]);
+        let tab = first_tab(&mut set, 1);
+        assert!(!set.transfer(tab, win(1), win(7)));
+        assert_eq!(set.window_mut(win(1)).unwrap().app().index_of(tab), Some(0));
+    }
+
+    #[test]
+    fn transfer_of_an_unknown_tab_is_a_no_op() {
+        let mut set = set_with(&[(1, 2), (2, 1)]);
+        assert!(!set.transfer(TabId(u64::MAX), win(1), win(2)));
+        assert_eq!((tab_count(&mut set, 1), tab_count(&mut set, 2)), (2, 1));
+    }
+
+    #[test]
+    fn transfer_to_the_same_window_is_a_no_op() {
+        let mut set = set_with(&[(1, 2)]);
+        let tab = first_tab(&mut set, 1);
+        assert!(!set.transfer(tab, win(1), win(1)));
+        assert_eq!(tab_count(&mut set, 1), 2);
+    }
+
+    #[test]
+    fn moving_the_last_tab_out_closes_the_source_but_not_the_process() {
+        let mut set = set_with(&[(1, 1), (2, 1)]);
+        let tab = first_tab(&mut set, 1);
+        set.window_mut(win(1))
+            .unwrap()
+            .request(WindowRequest::MoveTabToWindow {
+                tab,
+                target: win(2),
+            });
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(2)]);
+        assert_eq!(tab_count(&mut set, 2), 2);
+    }
+
+    #[test]
+    fn a_paste_follows_a_moved_tab() {
+        let mut set = set_with(&[(1, 2), (2, 1)]);
+        let tab = first_tab(&mut set, 1);
+        assert!(set.transfer(tab, win(1), win(2)));
+        assert!(set.deliver_paste(tab, "x"));
+        assert!(!set.window_mut(win(1)).unwrap().deliver_paste(tab, "x"));
     }
 }

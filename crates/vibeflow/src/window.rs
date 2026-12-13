@@ -11,12 +11,12 @@ use alacritty_terminal::grid::Dimensions; // brings `columns()` / `screen_lines(
 use anyhow::{Context, Result};
 use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::Window;
+use winit::window::{Window, WindowId};
 
 use crate::app::App;
 use crate::render::tabs::RenameInputState;
 use crate::render::Renderer;
-use crate::session::SessionEvent;
+use crate::session::{PtySession, SessionEvent, TabId};
 
 /// #9: horizontal travel from the press point before a tab drag engages.
 /// Below this, press+release is a plain click (Stage 6 contract untouched).
@@ -291,6 +291,8 @@ fn key_to_bytes(
 pub enum WindowRequest {
     /// Close this window; its tabs end with it.
     CloseWindow,
+    /// Move the live tab `tab` from this window to the window `target`.
+    MoveTabToWindow { tab: TabId, target: WindowId },
 }
 
 /// Size and place for a window about to be created.
@@ -993,6 +995,60 @@ impl WindowApp {
     #[cfg(test)]
     pub(crate) fn app(&self) -> &App {
         &self.app
+    }
+
+    #[cfg(test)]
+    pub(crate) fn app_mut(&mut self) -> &mut App {
+        &mut self.app
+    }
+
+    /// Close or settle everything that holds a tab by index, so that the tab
+    /// list may change under it: commit an inline rename, close the context
+    /// menu, answer the confirm-close dialog as Cancel (no request), and
+    /// abandon a tab drag.
+    fn dismiss_index_holders(&mut self) {
+        self.commit_rename();
+        self.context_menu = None;
+        self.confirm_close = None;
+        self.abandon_tab_drag();
+    }
+
+    /// Hand the live tab `tab` over to the caller, shell and scrollback intact.
+    /// `None`, with nothing changed, when this window does not hold it.
+    pub(crate) fn release_tab(&mut self, tab: TabId) -> Option<PtySession> {
+        self.app.index_of(tab)?;
+        self.dismiss_index_holders();
+        // The rename commit above leaves the index valid; look it up again.
+        let idx = self.app.index_of(tab)?;
+        let mut session = self.app.take_tab(idx)?;
+        session.selection.clear();
+        self.request_redraw_if_attached();
+        Some(session)
+    }
+
+    /// Take in a live tab from another window: appended at the end and made
+    /// active.
+    pub(crate) fn adopt_tab(&mut self, session: PtySession) {
+        self.dismiss_index_holders();
+        let end = self.app.tabs().len();
+        self.app.insert_tab(end, session);
+        // Every tab of this window gets the window's grid size; a tab whose
+        // size did not change gets no SIGWINCH from the kernel.
+        self.resize_all_to_window();
+        self.request_redraw_if_attached();
+    }
+
+    /// Ask the OS window for focus, best effort. Nothing without a window.
+    pub(crate) fn focus_window(&self) {
+        if let Some(window) = self.window.as_ref() {
+            window.focus_window();
+        }
+    }
+
+    fn request_redraw_if_attached(&self) {
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
     }
 
     #[cfg(test)]
@@ -3611,5 +3667,65 @@ mod tests {
         assert!(!d.invalidated_by(3));
         assert!(d.invalidated_by(2), "tab closed mid-drag");
         assert!(d.invalidated_by(4), "tab opened mid-drag");
+    }
+
+    fn moved_tab() -> crate::session::PtySession {
+        let mut source = super::WindowApp::new_for_test_with_tabs(2);
+        let id = source.app().tabs()[0].id();
+        source.release_tab(id).expect("tab exists")
+    }
+
+    #[test]
+    fn an_arriving_tab_cancels_an_open_confirm_close_dialog() {
+        let mut target = super::WindowApp::new_for_test_with_tabs(1);
+        target.open_confirm_close_for_test(ConfirmCloseState::new(vec![], 1));
+        target.adopt_tab(moved_tab());
+        assert!(target.confirm_close.is_none());
+        assert!(
+            target.take_requests().is_empty(),
+            "Cancel must not close the window"
+        );
+        assert_eq!(target.app().tabs().len(), 2);
+    }
+
+    #[test]
+    fn an_arriving_tab_keeps_a_rename_in_progress() {
+        let mut target = super::WindowApp::new_for_test_with_tabs(1);
+        target.start_rename(0);
+        target.rename_state.as_mut().unwrap().buffer = "kept".to_owned();
+        target.adopt_tab(moved_tab());
+        assert!(target.rename_state.is_none());
+        assert_eq!(target.app().tabs()[0].label().title, "kept");
+    }
+
+    #[test]
+    fn an_arriving_tab_dismisses_an_open_context_menu() {
+        let mut target = super::WindowApp::new_for_test_with_tabs(1);
+        target.open_context_menu((10.0, 10.0), Some(0));
+        target.adopt_tab(moved_tab());
+        assert!(target.context_menu.is_none());
+    }
+
+    #[test]
+    fn a_released_tab_has_no_selection() {
+        let mut source = super::WindowApp::new_for_test_with_tabs(2);
+        let id = source.app().tabs()[0].id();
+        {
+            let (sel, term) = source.app_mut().tabs_mut()[0].split_borrow_mouse();
+            sel.select_all(term);
+        }
+        let session = source.release_tab(id).expect("tab exists");
+        assert!(session.selection.current().is_none());
+    }
+
+    #[test]
+    fn releasing_an_unknown_tab_changes_nothing() {
+        let mut source = super::WindowApp::new_for_test_with_tabs(2);
+        source.open_context_menu((10.0, 10.0), Some(0));
+        assert!(source
+            .release_tab(crate::session::TabId(u64::MAX))
+            .is_none());
+        assert!(source.context_menu.is_some());
+        assert_eq!(source.app().tabs().len(), 2);
     }
 }
