@@ -1130,9 +1130,12 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(5), || {
                 let _ = app.tabs_mut()[1].poll(Instant::now());
-                app.tab_busy_info(1).is_some()
+                // Wait for the label, not just a busy tab: the forked child
+                // is briefly still named after the shell before it execs.
+                app.tab_busy_info(1)
+                    .is_some_and(|b| b.display_label == "sleep")
             }),
-            "tab 1 with `sleep 30` should report busy_info within 5s"
+            "tab 1 with `sleep 30` should report busy_info labelled `sleep` within 5s"
         );
         let info = app.tab_busy_info(1).expect("busy info");
         assert_eq!(info.tab_index, 2, "1-based for display");
