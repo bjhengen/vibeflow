@@ -415,6 +415,21 @@ pub struct WindowApp {
     /// activity quiesces, cadence falls back to the cursor-blink boundary
     /// for low idle CPU.
     last_activity_at: Instant,
+    /// The title last given to the OS window, so `sync_window_title` calls
+    /// `set_title` only when it changes.
+    last_window_title: String,
+}
+
+/// The OS window title for a window whose active tab shows
+/// `active_tab_title`: `"<title> — vibeflow"`, or plain `"vibeflow"` when the
+/// tab title is empty or only whitespace.
+#[must_use]
+pub fn window_title_for(active_tab_title: &str) -> String {
+    if active_tab_title.trim().is_empty() {
+        "vibeflow".to_owned()
+    } else {
+        format!("{active_tab_title} — vibeflow")
+    }
 }
 
 impl WindowApp {
@@ -965,7 +980,31 @@ impl WindowApp {
             // Far-past epoch ensures the first tick paint fires promptly.
             last_redraw_request: long_ago,
             last_activity_at: long_ago,
+            last_window_title: "vibeflow".to_owned(),
         }
+    }
+
+    /// The displayed title of the active tab (`""` with no tabs).
+    #[must_use]
+    pub fn active_tab_title(&self) -> &str {
+        self.app
+            .tabs()
+            .get(self.app.active())
+            .map_or("", |tab| tab.label().title.as_str())
+    }
+
+    /// Give the OS window the title that follows its active tab. Does
+    /// nothing when the title has not changed; with no OS window (tests) it
+    /// still records the title.
+    pub fn sync_window_title(&mut self) {
+        let title = window_title_for(self.active_tab_title());
+        if title == self.last_window_title {
+            return;
+        }
+        if let Some(window) = &self.window {
+            window.set_title(&title);
+        }
+        self.last_window_title = title;
     }
 
     /// Give this window its OS window and renderer.
@@ -3727,5 +3766,27 @@ mod tests {
             .is_none());
         assert!(source.context_menu.is_some());
         assert_eq!(source.app().tabs().len(), 2);
+    }
+
+    #[test]
+    fn window_title_for_names_the_active_tab() {
+        assert_eq!(super::window_title_for("bash"), "bash — vibeflow");
+        assert_eq!(super::window_title_for(""), "vibeflow");
+        assert_eq!(super::window_title_for("   "), "vibeflow");
+        let long = "é".repeat(300);
+        assert_eq!(super::window_title_for(&long), format!("{long} — vibeflow"));
+    }
+
+    #[test]
+    fn the_window_title_follows_the_active_tab() {
+        let mut w = super::WindowApp::new_for_test_with_tabs(2);
+        w.app_mut().tabs_mut()[0].set_title("one".to_owned());
+        w.app_mut().tabs_mut()[1].set_title("two".to_owned());
+        w.app_mut().set_active(0);
+        w.sync_window_title();
+        assert_eq!(w.last_window_title, "one — vibeflow");
+        w.app_mut().set_active(1);
+        w.sync_window_title();
+        assert_eq!(w.last_window_title, "two — vibeflow");
     }
 }

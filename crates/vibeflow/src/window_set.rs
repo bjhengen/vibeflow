@@ -113,6 +113,13 @@ impl WindowSet {
             .min()
     }
 
+    /// Let every window retitle itself after its active tab.
+    fn sync_titles(&mut self) {
+        for (_, window) in &mut self.windows {
+            window.sync_window_title();
+        }
+    }
+
     /// Give clipboard text to the window holding `tab`. Returns `false` when
     /// no window holds it (the tab closed during the read); the text is
     /// dropped.
@@ -271,6 +278,7 @@ impl ApplicationHandler<AppUserEvent> for WindowSet {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let wake = self.tick_all(Instant::now());
+        self.sync_titles();
         self.finish(event_loop);
         if let Some(wake) = wake {
             event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
