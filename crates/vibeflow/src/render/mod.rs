@@ -897,8 +897,9 @@ impl Renderer {
     }
 
     /// v0.1.2 dirty-redraw: expose the cursor's next blink boundary so
-    /// `WindowApp::about_to_wait` can schedule a precise `WaitUntil` instead
-    /// of a fixed-cadence 100 ms timer. Returns `None` when blink is disabled.
+    /// `WindowApp::tick` can return a precise wake deadline, which
+    /// `WindowSet::about_to_wait` turns into a `WaitUntil`, instead of a
+    /// fixed-cadence 100 ms timer. Returns `None` when blink is disabled.
     pub fn cursor_next_toggle_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
         self.cursor.next_toggle_at(now)
     }

@@ -1,6 +1,6 @@
 //! TOML configuration: schema types, parsing, hot-reload, and the
 //! `AppUserEvent` enum delivered via `EventLoopProxy::send_event` from the
-//! file-watcher thread to `WindowApp::user_event` on the main thread.
+//! file-watcher thread to `WindowSet::user_event` on the main thread.
 
 pub mod bounds;
 pub mod error_banner;

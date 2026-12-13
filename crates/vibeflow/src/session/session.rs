@@ -19,9 +19,10 @@ use crate::session::osc::{DispatchEvent, OscDispatcher};
 use crate::session::pty::{spawn_pty, PtyHandles};
 use crate::session::tracker::{AiStateTracker, TabState, TrackerConfig, TrackerInput};
 
-/// Default tab size when the session is first spawned. The window size in
-/// `WindowApp::resumed` calls `App::resize_all` shortly after, which calls
-/// `PtySession::resize` and updates both the PTY and `Term`.
+/// Default tab size when the session is first spawned. For the first tab,
+/// `WindowSet::resumed` calls `App::resize_all` shortly after (through
+/// `WindowApp::resize_all_to_window`), which calls `PtySession::resize` and
+/// updates both the PTY and `Term`.
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
 

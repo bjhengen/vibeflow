@@ -421,4 +421,4 @@ RUST_LOG=vibeflow=info ./target/debug/vibeflow
 - [ ] The taskbar shows two different titles.
 - [ ] `Ctrl+Shift+I` opens About with the version; the menu shows the hint.
 - [ ] Regression in one window: reorder by drag, rename, close a busy tab.
-- [ ] Note memory (RSS) with one window and with two, and whether typing in one window is slower while the other is repainting. These are the numbers that decide whether the shared-GPU option is needed.
+- [ ] Note memory (RSS) with one window and with two, and whether typing in one window is slower while the other is repainting. These are the numbers that decide whether windows should share one GPU device instead of each creating its own.
