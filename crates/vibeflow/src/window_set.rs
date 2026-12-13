@@ -20,6 +20,13 @@ use crate::render::Renderer;
 use crate::session::TabId;
 use crate::window::{NewWindowSpec, WindowApp, WindowRequest};
 
+/// A "Move to New Window" that is waiting for its OS window.
+struct PendingMove {
+    tab: TabId,
+    from: WindowId,
+    spec: NewWindowSpec,
+}
+
 /// Every open window, plus what is shared between them: the config, the
 /// clipboard reader thread, and (until it starts) the config watcher's proxy.
 pub struct WindowSet {
@@ -113,10 +120,24 @@ impl WindowSet {
             .min()
     }
 
-    /// Let every window retitle itself after its active tab.
+    /// Let every window retitle itself after its active tab, then tell each
+    /// window about its siblings (creation order; none when alone).
     fn sync_titles(&mut self) {
         for (_, window) in &mut self.windows {
             window.sync_window_title();
+        }
+        let titles: Vec<(WindowId, String)> = self
+            .windows
+            .iter()
+            .map(|(id, window)| (*id, window.active_tab_title().to_owned()))
+            .collect();
+        for (id, window) in &mut self.windows {
+            let others = titles
+                .iter()
+                .filter(|(other, _)| other != id)
+                .cloned()
+                .collect();
+            window.set_other_windows(others);
         }
     }
 
@@ -147,16 +168,22 @@ impl WindowSet {
         }
     }
 
-    /// Carry out every window's requests, in window order.
-    fn carry_out_requests(&mut self) {
+    /// Carry out every window's requests, in window order. A "Move to New
+    /// Window" cannot finish without the event loop, so it comes back as a
+    /// [`PendingMove`] with the tab still in its window.
+    fn carry_out_requests(&mut self) -> Vec<PendingMove> {
         let mut to_close = Vec::new();
         let mut moves = Vec::new();
+        let mut new_window_moves = Vec::new();
         for (id, window) in &mut self.windows {
             for request in window.take_requests() {
                 match request {
                     WindowRequest::CloseWindow => to_close.push(*id),
                     WindowRequest::MoveTabToWindow { tab, target } => {
                         moves.push((tab, *id, target));
+                    }
+                    WindowRequest::MoveTabToNewWindow(tab) => {
+                        new_window_moves.push((tab, *id));
                     }
                 }
             }
@@ -168,8 +195,39 @@ impl WindowSet {
             }
             self.transfer(tab, from, to);
         }
+        let open_windows = self.windows.len();
+        let pending = new_window_moves
+            .into_iter()
+            .filter_map(|(tab, from)| {
+                let source = self.window_mut(from)?;
+                source.can_detach(tab).then(|| PendingMove {
+                    tab,
+                    from,
+                    spec: source.new_window_spec(open_windows),
+                })
+            })
+            .collect();
         // Dropping a window ends its tabs and closes the OS window.
         self.windows.retain(|(id, _)| !to_close.contains(id));
+        pending
+    }
+
+    /// Finish a "Move to New Window" once its OS window was (or was not)
+    /// opened. On failure the tab stays where it is.
+    fn complete_move(
+        &mut self,
+        pending: PendingMove,
+        opened: anyhow::Result<(WindowId, WindowApp)>,
+    ) {
+        match opened {
+            Ok((id, window)) => {
+                self.add_window(id, window);
+                self.transfer(pending.tab, pending.from, id);
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, "could not open a new window; the tab stays where it is");
+            }
+        }
     }
 
     /// Move the live tab `tab` from window `from` to window `to`. Returns
@@ -210,7 +268,15 @@ impl WindowSet {
     /// The one drain point, run after every event: carry out requests, close
     /// empty windows, and exit when none is left.
     fn finish(&mut self, event_loop: &ActiveEventLoop) {
-        self.carry_out_requests();
+        for pending in self.carry_out_requests() {
+            let opened = build_window(
+                event_loop,
+                &self.config_path,
+                self.clipboard_reader.clone(),
+                &pending.spec,
+            );
+            self.complete_move(pending, opened);
+        }
         self.close_empty_windows();
         if self.should_exit() {
             event_loop.exit();
@@ -537,5 +603,74 @@ mod tests {
             .app()
             .index_of(tab)
             .is_some());
+    }
+
+    fn name(set: &mut WindowSet, id: u64, title: &str) {
+        set.window_mut(win(id)).unwrap().app_mut().tabs_mut()[0].set_title(title.to_owned());
+    }
+
+    #[test]
+    fn each_window_learns_the_others_in_creation_order() {
+        let mut set = set_with(&[(1, 1), (2, 1), (3, 1)]);
+        name(&mut set, 1, "a");
+        name(&mut set, 2, "b");
+        name(&mut set, 3, "c");
+        set.sync_titles();
+        assert_eq!(
+            set.window_mut(win(2)).unwrap().other_windows(),
+            &[(win(1), "a".to_owned()), (win(3), "c".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_single_window_has_no_others() {
+        let mut set = set_with(&[(1, 1)]);
+        set.sync_titles();
+        assert!(set.window_mut(win(1)).unwrap().other_windows().is_empty());
+    }
+
+    fn pending_move(set: &mut WindowSet, id: u64) -> (TabId, Vec<PendingMove>) {
+        let tab = first_tab(set, id);
+        set.window_mut(win(id))
+            .unwrap()
+            .request(WindowRequest::MoveTabToNewWindow(tab));
+        (tab, set.carry_out_requests())
+    }
+
+    #[test]
+    fn move_to_new_window_waits_for_the_window_before_taking_the_tab() {
+        let mut set = set_with(&[(1, 2)]);
+        let (tab, pending) = pending_move(&mut set, 1);
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].tab, pending[0].from), (tab, win(1)));
+        assert_eq!(tab_count(&mut set, 1), 2, "not taken yet");
+    }
+
+    #[test]
+    fn moving_the_only_tab_to_a_new_window_is_dropped() {
+        let mut set = set_with(&[(1, 1)]);
+        let (_, pending) = pending_move(&mut set, 1);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_completed_move_puts_the_tab_in_the_new_window() {
+        let mut set = set_with(&[(1, 2)]);
+        let (tab, mut pending) = pending_move(&mut set, 1);
+        set.complete_move(pending.remove(0), Ok((win(2), WindowApp::new_for_test())));
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(1), win(2)]);
+        assert_eq!(set.window_mut(win(2)).unwrap().app().index_of(tab), Some(0));
+        assert_eq!(tab_count(&mut set, 1), 1);
+    }
+
+    #[test]
+    fn a_failed_window_build_leaves_the_tab_in_place() {
+        let mut set = set_with(&[(1, 2)]);
+        let (tab, mut pending) = pending_move(&mut set, 1);
+        set.complete_move(pending.remove(0), Err(anyhow::anyhow!("no gpu")));
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(1)]);
+        assert_eq!(set.window_mut(win(1)).unwrap().app().index_of(tab), Some(0));
     }
 }

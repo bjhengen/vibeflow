@@ -293,12 +293,31 @@ pub enum WindowRequest {
     CloseWindow,
     /// Move the live tab `tab` from this window to the window `target`.
     MoveTabToWindow { tab: TabId, target: WindowId },
+    /// Move the live tab to a window opened for it.
+    MoveTabToNewWindow(TabId),
 }
 
 /// Size and place for a window about to be created.
 pub struct NewWindowSpec {
     pub inner_size: winit::dpi::Size,
     pub position: Option<winit::dpi::PhysicalPosition<i32>>,
+}
+
+/// Where a window opened by "Move to New Window" goes: `source` shifted by
+/// 32 pixels on both axes for each window already open, so the new window
+/// does not hide the old one.
+#[must_use]
+pub fn detached_window_position(
+    source: winit::dpi::PhysicalPosition<i32>,
+    open_windows: usize,
+) -> winit::dpi::PhysicalPosition<i32> {
+    let shift = i32::try_from(open_windows)
+        .unwrap_or(i32::MAX / 32)
+        .saturating_mul(32);
+    winit::dpi::PhysicalPosition::new(
+        source.x.saturating_add(shift),
+        source.y.saturating_add(shift),
+    )
 }
 
 /// One vibeflow window. `WindowSet` (the winit `ApplicationHandler`) owns it
@@ -418,6 +437,9 @@ pub struct WindowApp {
     /// The title last given to the OS window, so `sync_window_title` calls
     /// `set_title` only when it changes.
     last_window_title: String,
+    /// The other open windows (id, active tab title) as of the end of the
+    /// last event-loop turn, for the tab menu's "Move to Window" entries.
+    other_windows: Vec<(WindowId, String)>,
 }
 
 /// The OS window title for a window whose active tab shows
@@ -450,6 +472,12 @@ impl WindowApp {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+    }
+
+    /// The id of the tab at `target_idx`, or of the active tab when `None`.
+    fn tab_id_at(&self, target_idx: Option<usize>) -> Option<TabId> {
+        let idx = target_idx.unwrap_or_else(|| self.app.active());
+        self.app.tabs().get(idx).map(|tab| tab.id())
     }
 
     fn dispatch_menu_action(
@@ -507,6 +535,16 @@ impl WindowApp {
                     });
             }
             MenuAction::ShowAbout => self.open_about(),
+            MenuAction::MoveToNewWindow => {
+                if let Some(tab) = self.tab_id_at(target_idx) {
+                    self.request(WindowRequest::MoveTabToNewWindow(tab));
+                }
+            }
+            MenuAction::MoveToWindow(target) => {
+                if let Some(tab) = self.tab_id_at(target_idx) {
+                    self.request(WindowRequest::MoveTabToWindow { tab, target });
+                }
+            }
             MenuAction::SetTheme(name) => {
                 let target = target_idx.unwrap_or_else(|| self.app.active());
                 if let Some(s) = self.app.tabs_mut().get_mut(target) {
@@ -981,6 +1019,7 @@ impl WindowApp {
             last_redraw_request: long_ago,
             last_activity_at: long_ago,
             last_window_title: "vibeflow".to_owned(),
+            other_windows: Vec::new(),
         }
     }
 
@@ -1005,6 +1044,42 @@ impl WindowApp {
             window.set_title(&title);
         }
         self.last_window_title = title;
+    }
+
+    /// Record the other open windows for the tab menu.
+    pub fn set_other_windows(&mut self, others: Vec<(WindowId, String)>) {
+        self.other_windows = others;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn other_windows(&self) -> &[(WindowId, String)] {
+        &self.other_windows
+    }
+
+    /// True when this window holds `tab` and has another tab besides it, so
+    /// the tab can leave without emptying the window.
+    #[must_use]
+    pub(crate) fn can_detach(&self, tab: TabId) -> bool {
+        self.app.index_of(tab).is_some() && self.app.tabs().len() > 1
+    }
+
+    /// Size and place for a window opened beside this one, given how many
+    /// windows are open now. With no OS window, a default size and no place.
+    #[must_use]
+    pub(crate) fn new_window_spec(&self, open_windows: usize) -> NewWindowSpec {
+        match self.window.as_ref() {
+            Some(window) => NewWindowSpec {
+                inner_size: window.inner_size().into(),
+                position: window
+                    .outer_position()
+                    .ok()
+                    .map(|p| detached_window_position(p, open_windows)),
+            },
+            None => NewWindowSpec {
+                inner_size: winit::dpi::LogicalSize::new(960, 600).into(),
+                position: None,
+            },
+        }
     }
 
     /// Give this window its OS window and renderer.
@@ -1642,7 +1717,7 @@ impl WindowApp {
                     .unwrap_or(true);
                 let tab_count = self.app.tabs().len();
                 let theme_names = self.theme_registry.names();
-                context_menu::tab_menu(idx, is_dead, tab_count, &theme_names)
+                context_menu::tab_menu(idx, is_dead, tab_count, &theme_names, &self.other_windows)
             }
             None => {
                 let active = self.app.active();
@@ -3788,5 +3863,37 @@ mod tests {
         w.app_mut().set_active(1);
         w.sync_window_title();
         assert_eq!(w.last_window_title, "two — vibeflow");
+    }
+
+    #[test]
+    fn the_menu_move_actions_record_requests_by_tab_id() {
+        use crate::render::context_menu::MenuAction;
+        let mut app = super::WindowApp::new_for_test_with_tabs(2);
+        let id = app.app().tabs()[1].id();
+        let target = WindowId::from(5u64);
+        app.dispatch_menu_action(MenuAction::MoveToNewWindow, Some(1));
+        app.dispatch_menu_action(MenuAction::MoveToWindow(target), Some(1));
+        app.dispatch_menu_action(MenuAction::MoveToNewWindow, Some(9));
+        assert_eq!(
+            app.take_requests(),
+            vec![
+                super::WindowRequest::MoveTabToNewWindow(id),
+                super::WindowRequest::MoveTabToWindow { tab: id, target },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_detached_window_is_offset_per_open_window() {
+        use winit::dpi::PhysicalPosition;
+        let source = PhysicalPosition::new(100, 100);
+        assert_eq!(
+            super::detached_window_position(source, 1),
+            PhysicalPosition::new(132, 132)
+        );
+        assert_eq!(
+            super::detached_window_position(source, 2),
+            PhysicalPosition::new(164, 164)
+        );
     }
 }

@@ -3,6 +3,7 @@
 //! layer — see the Stage 10 design spec for the YAGNI rationale.
 
 use crate::keymap::Shortcut;
+use winit::window::WindowId;
 
 /// Resolved menu color palette. Written by `Renderer::set_menu_colors` from
 /// the hot-reload path and read by `build_rects` (Task 13).
@@ -39,6 +40,10 @@ pub enum MenuAction {
     ShowAbout,
     /// Stage 13: apply a named theme to the target tab (per-tab override).
     SetTheme(String),
+    /// Move the target tab into a window of its own.
+    MoveToNewWindow,
+    /// Move the target tab into the window with this id.
+    MoveToWindow(WindowId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,14 +73,35 @@ impl MenuItem {
     }
 }
 
-/// Pure-logic builder for the tab right-click menu.
+/// The "Move to Window: <title>" entry label. The title is cut to its first
+/// 32 characters (with `…` when longer); an empty or blank title reads
+/// `(untitled)`.
+#[must_use]
+pub fn move_to_window_label(title: &str) -> String {
+    const MAX_CHARS: usize = 32;
+    let title = title.trim();
+    if title.is_empty() {
+        return "Move to Window: (untitled)".to_owned();
+    }
+    let mut chars = title.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("Move to Window: {head}…")
+    } else {
+        format!("Move to Window: {head}")
+    }
+}
+
+/// Pure-logic builder for the tab right-click menu. `other_windows` lists
+/// the other open windows (id and active tab title) in creation order.
 pub fn tab_menu(
     _target_idx: SessionIdx,
     is_dead: bool,
     tab_count: usize,
     theme_names: &[String],
+    other_windows: &[(WindowId, String)],
 ) -> Vec<MenuItem> {
-    let mut items = Vec::with_capacity(7 + theme_names.len() + 1);
+    let mut items = Vec::with_capacity(9 + other_windows.len() + theme_names.len() + 1);
     items.push(MenuItem {
         label: "Rename Tab".to_owned(),
         shortcut_hint: Some("Ctrl+Shift+E"),
@@ -115,6 +141,23 @@ pub fn tab_menu(
         enabled: tab_count > 1,
         kind: ItemKind::Action,
     });
+    items.push(MenuItem::separator());
+    items.push(MenuItem {
+        label: "Move to New Window".to_owned(),
+        shortcut_hint: None,
+        action: MenuAction::MoveToNewWindow,
+        enabled: tab_count > 1,
+        kind: ItemKind::Action,
+    });
+    for (id, title) in other_windows {
+        items.push(MenuItem {
+            label: move_to_window_label(title),
+            shortcut_hint: None,
+            action: MenuAction::MoveToWindow(*id),
+            enabled: true,
+            kind: ItemKind::Action,
+        });
+    }
     if !theme_names.is_empty() {
         items.push(MenuItem::separator());
         for name in theme_names {
@@ -540,6 +583,7 @@ pub fn build_glyphs(
 mod tests {
     use super::*;
     use crate::keymap::Shortcut;
+    use winit::window::WindowId;
 
     fn assert_action(item: &MenuItem, label: &str, action: MenuAction) {
         assert_eq!(item.label.as_str(), label, "label mismatch");
@@ -559,9 +603,16 @@ mod tests {
 
     #[test]
     fn tab_menu_alive_excludes_restart_tab() {
-        let items = tab_menu(0, /* is_dead */ false, /* tab_count */ 2, &[]);
-        // Rename, ───, New Tab, ───, Close Tab, Close Other Tabs.
-        assert_eq!(items.len(), 6);
+        let items = tab_menu(
+            0,
+            /* is_dead */ false,
+            /* tab_count */ 2,
+            &[],
+            &[],
+        );
+        // Rename, ───, New Tab, ───, Close Tab, Close Other Tabs, ───,
+        // Move to New Window.
+        assert_eq!(items.len(), 8);
         assert_action(
             &items[0],
             "Rename Tab",
@@ -580,9 +631,10 @@ mod tests {
 
     #[test]
     fn tab_menu_dead_includes_restart_tab() {
-        let items = tab_menu(0, /* is_dead */ true, /* tab_count */ 2, &[]);
-        // Rename, Restart, ───, New Tab, ───, Close Tab, Close Other Tabs.
-        assert_eq!(items.len(), 7);
+        let items = tab_menu(0, /* is_dead */ true, /* tab_count */ 2, &[], &[]);
+        // Rename, Restart, ───, New Tab, ───, Close Tab, Close Other Tabs,
+        // ───, Move to New Window.
+        assert_eq!(items.len(), 9);
         assert_action(
             &items[0],
             "Rename Tab",
@@ -599,7 +651,7 @@ mod tests {
 
     #[test]
     fn tab_menu_single_tab_disables_close_other_tabs() {
-        let items = tab_menu(0, false, 1, &[]);
+        let items = tab_menu(0, false, 1, &[], &[]);
         let close_others = items
             .iter()
             .find(|i| i.label == "Close Other Tabs")
@@ -612,7 +664,7 @@ mod tests {
 
     #[test]
     fn tab_menu_multi_tab_enables_close_other_tabs() {
-        let items = tab_menu(0, false, 3, &[]);
+        let items = tab_menu(0, false, 3, &[], &[]);
         let close_others = items
             .iter()
             .find(|i| i.label == "Close Other Tabs")
@@ -622,13 +674,77 @@ mod tests {
 
     #[test]
     fn tab_menu_shortcut_hints() {
-        let items = tab_menu(0, true, 2, &[]);
+        let items = tab_menu(0, true, 2, &[], &[]);
         let by_label = |l: &str| items.iter().find(|i| i.label == l).unwrap();
         assert_eq!(by_label("Rename Tab").shortcut_hint, Some("Ctrl+Shift+E"));
         assert_eq!(by_label("Restart Tab").shortcut_hint, Some("Ctrl+Shift+R"));
         assert_eq!(by_label("New Tab").shortcut_hint, Some("Ctrl+Shift+T"));
         assert_eq!(by_label("Close Tab").shortcut_hint, Some("Ctrl+Shift+W"));
         assert_eq!(by_label("Close Other Tabs").shortcut_hint, None);
+    }
+
+    fn w(n: u64) -> WindowId {
+        WindowId::from(n)
+    }
+
+    fn labels(items: &[MenuItem]) -> Vec<&str> {
+        items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    #[test]
+    fn tab_menu_offers_move_to_new_window_only_with_another_tab() {
+        let one = tab_menu(0, false, 1, &[], &[]);
+        let two = tab_menu(0, false, 2, &[], &[]);
+        let find = |items: &[MenuItem]| {
+            items
+                .iter()
+                .find(|i| i.label == "Move to New Window")
+                .cloned()
+                .unwrap()
+        };
+        assert!(!find(&one).enabled);
+        assert!(find(&two).enabled);
+        assert_eq!(find(&two).action, MenuAction::MoveToNewWindow);
+    }
+
+    #[test]
+    fn tab_menu_lists_other_windows_after_close_other_tabs() {
+        let others = vec![(w(2), "build".to_owned()), (w(3), "logs".to_owned())];
+        let items = tab_menu(0, false, 2, &["dark".to_owned()], &others);
+        let l = labels(&items);
+        let at = |s: &str| l.iter().position(|x| *x == s).unwrap();
+        assert!(at("Close Other Tabs") < at("Move to New Window"));
+        assert_eq!(at("Move to Window: build"), at("Move to New Window") + 1);
+        assert_eq!(at("Move to Window: logs"), at("Move to New Window") + 2);
+        assert!(at("Move to Window: logs") < at("Theme: dark"));
+        assert_eq!(
+            items[at("Move to Window: logs")].action,
+            MenuAction::MoveToWindow(w(3))
+        );
+    }
+
+    #[test]
+    fn tab_menu_has_no_move_to_window_entry_without_other_windows() {
+        let items = tab_menu(0, false, 2, &[], &[]);
+        assert!(!labels(&items)
+            .iter()
+            .any(|l| l.starts_with("Move to Window:")));
+    }
+
+    #[test]
+    fn move_to_window_label_is_cut_on_a_character_boundary() {
+        assert_eq!(move_to_window_label("bash"), "Move to Window: bash");
+        assert_eq!(move_to_window_label(""), "Move to Window: (untitled)");
+        assert_eq!(move_to_window_label("  "), "Move to Window: (untitled)");
+        let long = "é".repeat(40);
+        assert_eq!(
+            move_to_window_label(&long),
+            format!("Move to Window: {}…", "é".repeat(32))
+        );
+        assert_eq!(
+            move_to_window_label(&"x".repeat(32)),
+            format!("Move to Window: {}", "x".repeat(32))
+        );
     }
 
     // ---- grid_menu --------------------------------------------------------
@@ -973,7 +1089,7 @@ mod tests {
     #[test]
     fn tab_menu_appends_theme_items_when_names_present() {
         let names = vec!["alpha".to_string(), "beta".to_string()];
-        let items = tab_menu(0, false, 2, &names);
+        let items = tab_menu(0, false, 2, &names, &[]);
         // Last two items are the theme entries, preceded by a separator.
         let themes: Vec<_> = items
             .iter()
@@ -985,7 +1101,7 @@ mod tests {
         assert_eq!(themes[1].label.as_str(), "Theme: beta");
         assert!(matches!(&themes[1].action, MenuAction::SetTheme(n) if n == "beta"));
         // Empty names → no theme items / no extra trailing separator.
-        let none = tab_menu(0, false, 2, &[]);
+        let none = tab_menu(0, false, 2, &[], &[]);
         assert!(none
             .iter()
             .all(|i| !matches!(i.action, MenuAction::SetTheme(_))));
