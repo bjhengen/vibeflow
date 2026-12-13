@@ -73,7 +73,7 @@ impl MenuItem {
     }
 }
 
-/// The "Move to Window: <title>" entry label. The title is cut to its first
+/// The `Move to Window: <title>` entry label. The title is cut to its first
 /// 32 characters (with `…` when longer); an empty or blank title reads
 /// `(untitled)`.
 #[must_use]

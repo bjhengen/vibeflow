@@ -32,6 +32,8 @@ struct PendingMove {
 pub struct WindowSet {
     /// Creation order.
     windows: Vec<(WindowId, WindowApp)>,
+    /// Windows that asked to close and have not been dropped yet.
+    closing: Vec<WindowId>,
     /// True once the first window was added.
     started: bool,
     config_path: PathBuf,
@@ -61,6 +63,7 @@ impl WindowSet {
         };
         Self {
             windows: Vec::new(),
+            closing: Vec::new(),
             started: false,
             config_path,
             config,
@@ -75,6 +78,7 @@ impl WindowSet {
     fn new_for_test() -> Self {
         Self {
             windows: Vec::new(),
+            closing: Vec::new(),
             started: false,
             config_path: PathBuf::new(),
             config: Config::default_values(),
@@ -172,13 +176,12 @@ impl WindowSet {
     /// Window" cannot finish without the event loop, so it comes back as a
     /// [`PendingMove`] with the tab still in its window.
     fn carry_out_requests(&mut self) -> Vec<PendingMove> {
-        let mut to_close = Vec::new();
         let mut moves = Vec::new();
         let mut new_window_moves = Vec::new();
         for (id, window) in &mut self.windows {
             for request in window.take_requests() {
                 match request {
-                    WindowRequest::CloseWindow => to_close.push(*id),
+                    WindowRequest::CloseWindow => self.closing.push(*id),
                     WindowRequest::MoveTabToWindow { tab, target } => {
                         moves.push((tab, *id, target));
                     }
@@ -190,7 +193,7 @@ impl WindowSet {
         }
         for (tab, from, to) in moves {
             // A tab moved into a window that is about to close would end with it.
-            if to_close.contains(&to) {
+            if self.closing.contains(&to) {
                 continue;
             }
             self.transfer(tab, from, to);
@@ -207,9 +210,16 @@ impl WindowSet {
                 })
             })
             .collect();
-        // Dropping a window ends its tabs and closes the OS window.
-        self.windows.retain(|(id, _)| !to_close.contains(id));
         pending
+    }
+
+    /// Drop every window that asked to close. A separate step from
+    /// `carry_out_requests` because a tab on its way to a new window must
+    /// leave before its old window closes; dropping a window ends its tabs
+    /// and closes the OS window.
+    fn close_requested_windows(&mut self) {
+        let closing = std::mem::take(&mut self.closing);
+        self.windows.retain(|(id, _)| !closing.contains(id));
     }
 
     /// Finish a "Move to New Window" once its OS window was (or was not)
@@ -277,6 +287,7 @@ impl WindowSet {
             );
             self.complete_move(pending, opened);
         }
+        self.close_requested_windows();
         self.close_empty_windows();
         if self.should_exit() {
             event_loop.exit();
@@ -419,6 +430,7 @@ mod tests {
     /// The event-loop-free part of `finish`.
     fn settle(set: &mut WindowSet) -> bool {
         set.carry_out_requests();
+        set.close_requested_windows();
         set.close_empty_windows();
         set.should_exit()
     }
@@ -672,5 +684,38 @@ mod tests {
         assert!(!settle(&mut set));
         assert_eq!(set.window_ids(), vec![win(1)]);
         assert_eq!(set.window_mut(win(1)).unwrap().app().index_of(tab), Some(0));
+    }
+
+    #[test]
+    fn a_move_to_a_new_window_out_of_a_closing_window_still_happens() {
+        let mut set = set_with(&[(1, 2)]);
+        let tab = first_tab(&mut set, 1);
+        let source = set.window_mut(win(1)).unwrap();
+        source.request(WindowRequest::MoveTabToNewWindow(tab));
+        source.request(WindowRequest::CloseWindow);
+        let mut pending = set.carry_out_requests();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(set.window_ids(), vec![win(1)], "not closed yet");
+        set.complete_move(pending.remove(0), Ok((win(2), WindowApp::new_for_test())));
+        set.close_requested_windows();
+        set.close_empty_windows();
+        assert_eq!(set.window_ids(), vec![win(2)]);
+        assert_eq!(set.window_mut(win(2)).unwrap().app().index_of(tab), Some(0));
+        assert!(!set.should_exit());
+    }
+
+    #[test]
+    fn a_closing_window_whose_new_window_fails_to_open_still_closes() {
+        let mut set = set_with(&[(1, 2)]);
+        let tab = first_tab(&mut set, 1);
+        let source = set.window_mut(win(1)).unwrap();
+        source.request(WindowRequest::MoveTabToNewWindow(tab));
+        source.request(WindowRequest::CloseWindow);
+        let mut pending = set.carry_out_requests();
+        set.complete_move(pending.remove(0), Err(anyhow::anyhow!("no gpu")));
+        set.close_requested_windows();
+        set.close_empty_windows();
+        assert!(set.window_ids().is_empty());
+        assert!(set.should_exit());
     }
 }
