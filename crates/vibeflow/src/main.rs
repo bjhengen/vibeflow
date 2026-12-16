@@ -1,7 +1,7 @@
 //! `vibeflow` binary entry point.
 //!
 //! Initialises tracing, builds a winit `EventLoop`, and runs the
-//! [`vibeflow::window::WindowApp`]. The Stage 3 sleep-loop demo is gone —
+//! [`vibeflow::window_set::WindowSet`]. The Stage 3 sleep-loop demo is gone —
 //! Stage 4 is the real binary.
 //!
 //! Also handles the `--import-colors <path> [--overwrite]` subcommand, which
@@ -9,7 +9,7 @@
 //! writes it to `~/.config/vibeflow/themes/<name>.toml`.
 
 use anyhow::{Context, Result};
-use vibeflow::window::WindowApp;
+use vibeflow::window_set::WindowSet;
 use winit::event_loop::EventLoop;
 
 fn main() -> Result<()> {
@@ -92,7 +92,7 @@ fn run_gui() -> Result<()> {
         .context("create winit EventLoop")?;
 
     let proxy = event_loop.create_proxy();
-    let mut app = WindowApp::new(proxy);
+    let mut app = WindowSet::new(proxy);
     event_loop
         .run_app(&mut app)
         .context("run winit event loop")?;

@@ -35,6 +35,7 @@ Three tiers, in priority order:
 - GPU rendering (wgpu) — fast, smooth scrollback.
 - Multiple tabs with per-tab AI-state indicator + title.
 - Drag tabs to reorder (live snap); `Ctrl+Shift+PgUp`/`PgDn` moves the active tab.
+- Several windows: right-click a tab and choose **Move to New Window**, or **Move to Window: …** to send it to another vibeflow window. The session keeps running.
 - Full iTerm2 color-scheme import (`vibeflow --import-colors <path>`).
 - Truecolor, italics, color emoji.
 - Configurable bell (`visual` / `audible` / `both` / `silent`, debounced).
@@ -159,7 +160,10 @@ Keybindings (default; configurable):
 | Move tab right | `Ctrl+Shift+PgDn` |
 | Copy | `Ctrl+Shift+C` |
 | Paste | `Ctrl+Shift+V` |
+| About (shows the version) | `Ctrl+Shift+I` |
 | Scrollback up/down | `Shift+PgUp` / `Shift+PgDn` |
+
+To see which version you are running: `vibeflow --version`, or open About (`Ctrl+Shift+I`, or right-click the terminal and choose **About vibeflow**).
 
 ## Protocol
 

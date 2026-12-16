@@ -26,6 +26,8 @@ pub enum Shortcut {
     /// Ctrl+Shift+PageUp / Ctrl+Shift+PageDown (GNOME Terminal convention).
     MoveTabLeft,
     MoveTabRight,
+    /// #35: open (or, while open, close) the About panel. Default Ctrl+Shift+I.
+    ShowAbout,
 }
 
 /// Keyed lookup table. Constructed via `ShortcutTable::with_default_bindings()`
@@ -144,6 +146,13 @@ impl ShortcutTable {
                 &[(
                     ModifiersState::CONTROL.union(ModifiersState::SHIFT),
                     ChordKeyDisc::Char('a'),
+                )],
+            ),
+            (
+                Shortcut::ShowAbout,
+                &[(
+                    ModifiersState::CONTROL.union(ModifiersState::SHIFT),
+                    ChordKeyDisc::Char('i'),
                 )],
             ),
             (
@@ -461,8 +470,16 @@ mod tests {
         let t = ShortcutTable::with_default_bindings();
         // 8 original actions × 2 chord aliases = 16 entries,
         // + 1 for SelectAll (Ctrl+Shift+A only)
-        // + 2 for MoveTabLeft/MoveTabRight (one chord each) = 19.
-        assert_eq!(t.by_chord.len(), 19);
+        // + 2 for MoveTabLeft/MoveTabRight (one chord each)
+        // + 1 for ShowAbout (Ctrl+Shift+I only) = 20.
+        assert_eq!(t.by_chord.len(), 20);
+    }
+
+    #[test]
+    fn default_table_binds_ctrl_shift_i_to_show_about() {
+        let table = ShortcutTable::with_default_bindings();
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(table.lookup(&ch("I"), mods), Some(Shortcut::ShowAbout));
     }
 
     #[test]

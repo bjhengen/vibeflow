@@ -103,9 +103,13 @@ fn busy_tabs_lists_subprocess_with_running_label() {
     assert!(
         wait_until(Duration::from_secs(5), || {
             let _ = app.tabs_mut()[0].poll(Instant::now());
-            !app.busy_tabs().is_empty()
+            // Wait for the label, not just a busy tab: the forked child is
+            // briefly still named after the shell before it execs.
+            app.busy_tabs()
+                .first()
+                .is_some_and(|b| b.display_label == "sleep")
         }),
-        "bash running `sleep 30` should surface a busy tab within 5s"
+        "bash running `sleep 30` should surface a busy tab labelled `sleep` within 5s"
     );
     let busy = app.busy_tabs();
     assert_eq!(busy.len(), 1);

@@ -3,6 +3,7 @@
 //! layer — see the Stage 10 design spec for the YAGNI rationale.
 
 use crate::keymap::Shortcut;
+use winit::window::WindowId;
 
 /// Resolved menu color palette. Written by `Renderer::set_menu_colors` from
 /// the hot-reload path and read by `build_rects` (Task 13).
@@ -39,6 +40,10 @@ pub enum MenuAction {
     ShowAbout,
     /// Stage 13: apply a named theme to the target tab (per-tab override).
     SetTheme(String),
+    /// Move the target tab into a window of its own.
+    MoveToNewWindow,
+    /// Move the target tab into the window with this id.
+    MoveToWindow(WindowId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,14 +73,35 @@ impl MenuItem {
     }
 }
 
-/// Pure-logic builder for the tab right-click menu.
+/// The `Move to Window: <title>` entry label. The title is cut to its first
+/// 32 characters (with `…` when longer); an empty or blank title reads
+/// `(untitled)`.
+#[must_use]
+pub fn move_to_window_label(title: &str) -> String {
+    const MAX_CHARS: usize = 32;
+    let title = title.trim();
+    if title.is_empty() {
+        return "Move to Window: (untitled)".to_owned();
+    }
+    let mut chars = title.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("Move to Window: {head}…")
+    } else {
+        format!("Move to Window: {head}")
+    }
+}
+
+/// Pure-logic builder for the tab right-click menu. `other_windows` lists
+/// the other open windows (id and active tab title) in creation order.
 pub fn tab_menu(
     _target_idx: SessionIdx,
     is_dead: bool,
     tab_count: usize,
     theme_names: &[String],
+    other_windows: &[(WindowId, String)],
 ) -> Vec<MenuItem> {
-    let mut items = Vec::with_capacity(7 + theme_names.len() + 1);
+    let mut items = Vec::with_capacity(9 + other_windows.len() + theme_names.len() + 1);
     items.push(MenuItem {
         label: "Rename Tab".to_owned(),
         shortcut_hint: Some("Ctrl+Shift+E"),
@@ -115,6 +141,23 @@ pub fn tab_menu(
         enabled: tab_count > 1,
         kind: ItemKind::Action,
     });
+    items.push(MenuItem::separator());
+    items.push(MenuItem {
+        label: "Move to New Window".to_owned(),
+        shortcut_hint: None,
+        action: MenuAction::MoveToNewWindow,
+        enabled: tab_count > 1,
+        kind: ItemKind::Action,
+    });
+    for (id, title) in other_windows {
+        items.push(MenuItem {
+            label: move_to_window_label(title),
+            shortcut_hint: None,
+            action: MenuAction::MoveToWindow(*id),
+            enabled: true,
+            kind: ItemKind::Action,
+        });
+    }
     if !theme_names.is_empty() {
         items.push(MenuItem::separator());
         for name in theme_names {
@@ -179,13 +222,22 @@ pub fn grid_menu(has_selection: bool) -> Vec<MenuItem> {
         },
         MenuItem {
             label: "About vibeflow".to_owned(),
-            shortcut_hint: None,
+            shortcut_hint: Some("Ctrl+Shift+I"),
             action: MenuAction::ShowAbout,
             enabled: true,
             kind: ItemKind::Action,
         },
     ]
 }
+
+/// Left inset of every row's label, and the right margin of a row that has
+/// no shortcut hint.
+const LABEL_INSET_PX: f32 = 14.0;
+
+/// What a row with a shortcut hint keeps free to the right of its label,
+/// beyond the hint's own width: the hint's 14 px right inset and a 14 px gap
+/// between label and hint.
+const HINT_RESERVE_PAD_PX: f32 = 28.0;
 
 /// Pixel-space rectangle: (x, y, w, h).
 pub type Rect = (f32, f32, f32, f32);
@@ -229,7 +281,9 @@ impl MenuLayout {
         window_size: (f32, f32),
     ) -> Self {
         const VPAD: f32 = 8.0;
-        const GUTTER: f32 = 32.0;
+        // What `build_glyphs` needs beside the label and hint text, so the
+        // widest row with a hint is not clipped.
+        const GUTTER: f32 = LABEL_INSET_PX + HINT_RESERVE_PAD_PX;
         const MIN_WIDTH: f32 = 220.0;
         const SEPARATOR_H: f32 = 1.0;
 
@@ -494,13 +548,13 @@ pub fn build_glyphs(
             };
 
         // Label: left-aligned with a 14 px left inset.
-        let label_x = rx + 14.0;
+        let label_x = rx + LABEL_INSET_PX;
         // Max-x clamp: stop before the right edge of the item rect minus a gutter.
         // If there's a hint, reserve enough space for it; otherwise use the full width.
         let hint_reserve = item
             .shortcut_hint
-            .map(|h| h.chars().count() as f32 * cell_w_f + 28.0)
-            .unwrap_or(14.0);
+            .map(|h| h.chars().count() as f32 * cell_w_f + HINT_RESERVE_PAD_PX)
+            .unwrap_or(LABEL_INSET_PX);
         let label_max_x = (rx + rw - hint_reserve).floor() as u32;
 
         crate::render::tabs::push_text_glyphs(
@@ -540,6 +594,7 @@ pub fn build_glyphs(
 mod tests {
     use super::*;
     use crate::keymap::Shortcut;
+    use winit::window::WindowId;
 
     fn assert_action(item: &MenuItem, label: &str, action: MenuAction) {
         assert_eq!(item.label.as_str(), label, "label mismatch");
@@ -559,9 +614,16 @@ mod tests {
 
     #[test]
     fn tab_menu_alive_excludes_restart_tab() {
-        let items = tab_menu(0, /* is_dead */ false, /* tab_count */ 2, &[]);
-        // Rename, ───, New Tab, ───, Close Tab, Close Other Tabs.
-        assert_eq!(items.len(), 6);
+        let items = tab_menu(
+            0,
+            /* is_dead */ false,
+            /* tab_count */ 2,
+            &[],
+            &[],
+        );
+        // Rename, ───, New Tab, ───, Close Tab, Close Other Tabs, ───,
+        // Move to New Window.
+        assert_eq!(items.len(), 8);
         assert_action(
             &items[0],
             "Rename Tab",
@@ -580,9 +642,10 @@ mod tests {
 
     #[test]
     fn tab_menu_dead_includes_restart_tab() {
-        let items = tab_menu(0, /* is_dead */ true, /* tab_count */ 2, &[]);
-        // Rename, Restart, ───, New Tab, ───, Close Tab, Close Other Tabs.
-        assert_eq!(items.len(), 7);
+        let items = tab_menu(0, /* is_dead */ true, /* tab_count */ 2, &[], &[]);
+        // Rename, Restart, ───, New Tab, ───, Close Tab, Close Other Tabs,
+        // ───, Move to New Window.
+        assert_eq!(items.len(), 9);
         assert_action(
             &items[0],
             "Rename Tab",
@@ -599,7 +662,7 @@ mod tests {
 
     #[test]
     fn tab_menu_single_tab_disables_close_other_tabs() {
-        let items = tab_menu(0, false, 1, &[]);
+        let items = tab_menu(0, false, 1, &[], &[]);
         let close_others = items
             .iter()
             .find(|i| i.label == "Close Other Tabs")
@@ -612,7 +675,7 @@ mod tests {
 
     #[test]
     fn tab_menu_multi_tab_enables_close_other_tabs() {
-        let items = tab_menu(0, false, 3, &[]);
+        let items = tab_menu(0, false, 3, &[], &[]);
         let close_others = items
             .iter()
             .find(|i| i.label == "Close Other Tabs")
@@ -622,13 +685,77 @@ mod tests {
 
     #[test]
     fn tab_menu_shortcut_hints() {
-        let items = tab_menu(0, true, 2, &[]);
+        let items = tab_menu(0, true, 2, &[], &[]);
         let by_label = |l: &str| items.iter().find(|i| i.label == l).unwrap();
         assert_eq!(by_label("Rename Tab").shortcut_hint, Some("Ctrl+Shift+E"));
         assert_eq!(by_label("Restart Tab").shortcut_hint, Some("Ctrl+Shift+R"));
         assert_eq!(by_label("New Tab").shortcut_hint, Some("Ctrl+Shift+T"));
         assert_eq!(by_label("Close Tab").shortcut_hint, Some("Ctrl+Shift+W"));
         assert_eq!(by_label("Close Other Tabs").shortcut_hint, None);
+    }
+
+    fn w(n: u64) -> WindowId {
+        WindowId::from(n)
+    }
+
+    fn labels(items: &[MenuItem]) -> Vec<&str> {
+        items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    #[test]
+    fn tab_menu_offers_move_to_new_window_only_with_another_tab() {
+        let one = tab_menu(0, false, 1, &[], &[]);
+        let two = tab_menu(0, false, 2, &[], &[]);
+        let find = |items: &[MenuItem]| {
+            items
+                .iter()
+                .find(|i| i.label == "Move to New Window")
+                .cloned()
+                .unwrap()
+        };
+        assert!(!find(&one).enabled);
+        assert!(find(&two).enabled);
+        assert_eq!(find(&two).action, MenuAction::MoveToNewWindow);
+    }
+
+    #[test]
+    fn tab_menu_lists_other_windows_after_close_other_tabs() {
+        let others = vec![(w(2), "build".to_owned()), (w(3), "logs".to_owned())];
+        let items = tab_menu(0, false, 2, &["dark".to_owned()], &others);
+        let l = labels(&items);
+        let at = |s: &str| l.iter().position(|x| *x == s).unwrap();
+        assert!(at("Close Other Tabs") < at("Move to New Window"));
+        assert_eq!(at("Move to Window: build"), at("Move to New Window") + 1);
+        assert_eq!(at("Move to Window: logs"), at("Move to New Window") + 2);
+        assert!(at("Move to Window: logs") < at("Theme: dark"));
+        assert_eq!(
+            items[at("Move to Window: logs")].action,
+            MenuAction::MoveToWindow(w(3))
+        );
+    }
+
+    #[test]
+    fn tab_menu_has_no_move_to_window_entry_without_other_windows() {
+        let items = tab_menu(0, false, 2, &[], &[]);
+        assert!(!labels(&items)
+            .iter()
+            .any(|l| l.starts_with("Move to Window:")));
+    }
+
+    #[test]
+    fn move_to_window_label_is_cut_on_a_character_boundary() {
+        assert_eq!(move_to_window_label("bash"), "Move to Window: bash");
+        assert_eq!(move_to_window_label(""), "Move to Window: (untitled)");
+        assert_eq!(move_to_window_label("  "), "Move to Window: (untitled)");
+        let long = "é".repeat(40);
+        assert_eq!(
+            move_to_window_label(&long),
+            format!("Move to Window: {}…", "é".repeat(32))
+        );
+        assert_eq!(
+            move_to_window_label(&"x".repeat(32)),
+            format!("Move to Window: {}", "x".repeat(32))
+        );
     }
 
     // ---- grid_menu --------------------------------------------------------
@@ -677,7 +804,10 @@ mod tests {
         assert_eq!(by_label("Select All").shortcut_hint, Some("Ctrl+Shift+A"));
         assert_eq!(by_label("Clear Buffer").shortcut_hint, None);
         assert_eq!(by_label("Open Config…").shortcut_hint, None);
-        assert_eq!(by_label("About vibeflow").shortcut_hint, None);
+        assert_eq!(
+            by_label("About vibeflow").shortcut_hint,
+            Some("Ctrl+Shift+I")
+        );
     }
 
     // ---- MenuLayout::compute ---------------------------------------------
@@ -733,6 +863,40 @@ mod tests {
     }
 
     #[test]
+    fn every_menu_row_fits_its_label_and_hint() {
+        let others = vec![(w(2), "build".to_owned()), (w(3), "x".repeat(40))];
+        let menus = [
+            ("grid menu", grid_menu(true)),
+            ("tab menu, one tab", tab_menu(0, false, 1, &[], &[])),
+            ("tab menu, several tabs", tab_menu(0, true, 3, &[], &[])),
+            (
+                "tab menu, several tabs, two other windows",
+                tab_menu(0, true, 3, &[], &others),
+            ),
+        ];
+        let font = metrics();
+        for (menu, items) in &menus {
+            let layout = MenuLayout::compute(items, font, (10.0, 10.0), (4000.0, 4000.0));
+            let width = layout.bbox.2;
+            for item in items.iter().filter(|i| i.kind == ItemKind::Action) {
+                let label_w = item.label.chars().count() as f32 * font.char_width_px;
+                let needed = match item.shortcut_hint {
+                    Some(hint) => {
+                        let hint_w = hint.chars().count() as f32 * font.char_width_px;
+                        LABEL_INSET_PX + label_w + hint_w + HINT_RESERVE_PAD_PX
+                    }
+                    None => LABEL_INSET_PX + label_w + LABEL_INSET_PX,
+                };
+                assert!(
+                    needed <= width,
+                    "{menu}: {:?} needs {needed} px but the menu is {width} px wide",
+                    item.label
+                );
+            }
+        }
+    }
+
+    #[test]
     fn layout_width_clamps_to_min_220() {
         let layout = MenuLayout::compute(&short_items(), metrics(), (10.0, 10.0), (1000.0, 1000.0));
         let (_, _, w, _) = layout.bbox;
@@ -744,7 +908,7 @@ mod tests {
         let items = long_items();
         let layout = MenuLayout::compute(&items, metrics(), (10.0, 10.0), (1000.0, 1000.0));
         let (_, _, w, _) = layout.bbox;
-        // Wide label is 33 chars × 8 px = 264 px; shortcut hint is 12 chars × 8 = 96; gutter 32 → ~392 px total.
+        // Wide label is 33 chars × 8 px = 264 px; shortcut hint is 12 chars × 8 = 96; gutter 42 → ~402 px total.
         assert!(w > 300.0, "expected wide menu, got {w}");
     }
 
@@ -970,7 +1134,7 @@ mod tests {
     #[test]
     fn tab_menu_appends_theme_items_when_names_present() {
         let names = vec!["alpha".to_string(), "beta".to_string()];
-        let items = tab_menu(0, false, 2, &names);
+        let items = tab_menu(0, false, 2, &names, &[]);
         // Last two items are the theme entries, preceded by a separator.
         let themes: Vec<_> = items
             .iter()
@@ -982,7 +1146,7 @@ mod tests {
         assert_eq!(themes[1].label.as_str(), "Theme: beta");
         assert!(matches!(&themes[1].action, MenuAction::SetTheme(n) if n == "beta"));
         // Empty names → no theme items / no extra trailing separator.
-        let none = tab_menu(0, false, 2, &[]);
+        let none = tab_menu(0, false, 2, &[], &[]);
         assert!(none
             .iter()
             .all(|i| !matches!(i.action, MenuAction::SetTheme(_))));

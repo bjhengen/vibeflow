@@ -38,6 +38,10 @@ pub struct ConfirmCloseState {
     pub tab_count: usize,
     pub focus: FocusedButton,
     pub scope: ConfirmCloseScope,
+    /// True when other vibeflow windows stay open, so closing this one does
+    /// not close vibeflow. Changes only the `Window` scope's heading.
+    /// `false` from both constructors.
+    pub other_windows_open: bool,
 }
 
 impl ConfirmCloseState {
@@ -61,6 +65,7 @@ impl ConfirmCloseState {
             tab_count,
             focus: FocusedButton::Cancel,
             scope,
+            other_windows_open: false,
         }
     }
 
@@ -82,6 +87,7 @@ impl ConfirmCloseState {
 /// v0.1.3 per-tab amendment: title text shown at the top of the dialog.
 pub fn title_text(state: &ConfirmCloseState) -> &'static str {
     match state.scope {
+        ConfirmCloseScope::Window if state.other_windows_open => "Close this window?",
         ConfirmCloseScope::Window => "Close vibeflow?",
         ConfirmCloseScope::SingleTab { .. } => "Close this tab?",
         ConfirmCloseScope::OtherTabs { .. } => "Close other tabs?",
@@ -664,6 +670,19 @@ mod tests_content {
         assert_eq!(title_text(&win), "Close vibeflow?");
         assert_eq!(title_text(&one), "Close this tab?");
         assert_eq!(title_text(&oth), "Close other tabs?");
+    }
+
+    #[test]
+    fn window_title_says_vibeflow_when_the_window_is_alone() {
+        let state = ConfirmCloseState::new(Vec::new(), 2);
+        assert_eq!(title_text(&state), "Close vibeflow?");
+    }
+
+    #[test]
+    fn window_title_says_this_window_when_other_windows_are_open() {
+        let mut state = ConfirmCloseState::new(Vec::new(), 2);
+        state.other_windows_open = true;
+        assert_eq!(title_text(&state), "Close this window?");
     }
 
     #[test]

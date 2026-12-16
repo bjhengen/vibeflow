@@ -33,8 +33,8 @@ impl CursorBlink {
     }
 
     /// Return the `Instant` at which `visible()` next flips state, or `None`
-    /// when blink is disabled (`blink_ms == 0`). Used by `WindowApp::about_to_wait`
-    /// to schedule the next dirty-redraw without a fixed 100 ms timer.
+    /// when blink is disabled (`blink_ms == 0`). Used by `WindowApp::tick` to
+    /// schedule the next dirty-redraw without a fixed 100 ms timer.
     #[must_use]
     pub fn next_toggle_at(&self, now: Instant) -> Option<Instant> {
         if self.blink_ms == 0 {

@@ -36,7 +36,7 @@ pub struct PtyHandles {
 /// defaults to 80×24; the caller should call
 /// [`crate::session::PtySession::resize`] (or [`crate::app::App::resize_all`])
 /// once the actual window dimensions are known. Stage 4 wires this from the
-/// `WindowEvent::Resized` handler and from `WindowApp::resumed`.
+/// `WindowEvent::Resized` handler and from `WindowSet::resumed`.
 ///
 /// # Errors
 /// Returns an `io::Error` if the PTY cannot be opened or the child cannot be

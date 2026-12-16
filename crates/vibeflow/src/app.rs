@@ -79,9 +79,6 @@ pub enum PasteOutcome {
 pub struct App {
     tabs: Vec<PtySession>,
     active: usize,
-    /// #33: source of [`TabId`]s. Monotonic; ids are never reused within a run,
-    /// so a stale delivery can never be mistaken for a live tab.
-    next_tab_id: u64,
     tracker_config: TrackerConfig,
     /// Mirror of `Config.tabs.respect_osc_title`. Applied to every new
     /// `PtySession` at spawn time so freshly-opened tabs honor the current
@@ -119,7 +116,6 @@ impl App {
         Self {
             tabs: Vec::new(),
             active: 0,
-            next_tab_id: 1,
             tracker_config: default_tracker_config(),
             default_respect_osc_title: true,
             default_allow_osc52_write: true,
@@ -203,8 +199,7 @@ impl App {
             .scrollbar_fade
             .set_fade_ms(self.default_scrollbar_fade_ms);
         session.theme = self.default_theme.clone();
-        session.set_id(crate::session::TabId(self.next_tab_id));
-        self.next_tab_id += 1;
+        session.set_id(crate::session::TabId::next());
         self.tabs.push(session);
         let idx = self.tabs.len() - 1;
         self.active = idx;
@@ -212,28 +207,54 @@ impl App {
     }
 
     /// Close (and drop) the tab at `idx`. The session's `Drop` kills the child
-    /// and joins the reader thread. Focus is preserved on whichever tab the user
-    /// was looking at: if a tab to the left of `active` is closed, `active`
-    /// shifts down to follow the still-focused element; if `active` is closed
-    /// or `active` is now past the end, it clamps to the last remaining tab.
+    /// and joins the reader thread. Focus handling is [`Self::take_tab`]'s.
     pub fn close_tab(&mut self, idx: usize) {
+        let _dropped = self.take_tab(idx);
+    }
+
+    /// Remove the tab at `idx` and hand it back alive: the child keeps running
+    /// and nothing is dropped, so the session can be given to another `App`
+    /// with [`Self::insert_tab`]. `None` when `idx` is out of range.
+    ///
+    /// Focus is preserved on whichever tab the user was looking at: if a tab
+    /// to the left of `active` is removed, `active` shifts down to follow the
+    /// still-focused element; if `active` is removed or is now past the end,
+    /// it clamps to the last remaining tab.
+    pub fn take_tab(&mut self, idx: usize) -> Option<PtySession> {
         if idx >= self.tabs.len() {
-            return;
+            return None;
         }
-        let _dropped = self.tabs.remove(idx);
+        let session = self.tabs.remove(idx);
         if idx < self.active {
-            // Closed a tab to the left of the focused one: every tab from
+            // Removed a tab to the left of the focused one: every tab from
             // `idx+1..` shifted down by one, so the focused index moves with it.
             self.active -= 1;
         } else if self.tabs.is_empty() {
-            // Closed the only remaining tab — sentinel value. `app.tabs().get(0)`
+            // Removed the only remaining tab — sentinel value. `app.tabs().get(0)`
             // returns None on an empty Vec, so this is harmless until Stage 8's
             // "no tabs → quit" logic lands.
             self.active = 0;
         } else if self.active >= self.tabs.len() {
-            // Closed the last tab while it was focused (or beyond): clamp.
+            // Removed the last tab while it was focused (or beyond): clamp.
             self.active = self.tabs.len() - 1;
         }
+        Some(session)
+    }
+
+    /// Insert a live session (from [`Self::take_tab`], possibly of another
+    /// `App`) at `idx`, clamped to the tab count. The inserted tab becomes
+    /// active. Returns the index actually used.
+    pub fn insert_tab(&mut self, idx: usize, session: PtySession) -> usize {
+        let idx = idx.min(self.tabs.len());
+        self.tabs.insert(idx, session);
+        self.active = idx;
+        idx
+    }
+
+    /// Index of the tab with this id, if it is in this `App`.
+    #[must_use]
+    pub fn index_of(&self, id: crate::session::TabId) -> Option<usize> {
+        self.tabs.iter().position(|s| s.id() == id)
     }
 
     /// #9: move the tab at `from` to position `to` (drag-reorder / keyboard
@@ -317,7 +338,6 @@ impl App {
     /// flight; the text is dropped rather than delivered somewhere else.
     pub fn paste_into(&mut self, id: crate::session::TabId, text: &str) -> PasteOutcome {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id() == id) else {
-            tracing::debug!("clipboard text arrived for a tab that has closed; dropping it");
             return PasteOutcome::TabGone;
         };
         let bracketed = tab
@@ -1109,9 +1129,12 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(5), || {
                 let _ = app.tabs_mut()[1].poll(Instant::now());
-                app.tab_busy_info(1).is_some()
+                // Wait for the label, not just a busy tab: the forked child
+                // is briefly still named after the shell before it execs.
+                app.tab_busy_info(1)
+                    .is_some_and(|b| b.display_label == "sleep")
             }),
-            "tab 1 with `sleep 30` should report busy_info within 5s"
+            "tab 1 with `sleep 30` should report busy_info labelled `sleep` within 5s"
         );
         let info = app.tab_busy_info(1).expect("busy info");
         assert_eq!(info.tab_index, 2, "1-based for display");
@@ -1237,6 +1260,111 @@ mod tests {
 
     fn titles(app: &App) -> Vec<String> {
         app.tabs().iter().map(|s| s.label().title.clone()).collect()
+    }
+
+    fn abc() -> App {
+        let mut app = App::new();
+        for n in ["a", "b", "c"] {
+            spawn_named(&mut app, n);
+        }
+        app
+    }
+
+    #[test]
+    fn take_tab_out_of_range_returns_none() {
+        let mut app = abc();
+        assert!(app.take_tab(3).is_none());
+        assert_eq!(titles(&app), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn take_tab_left_of_active_shifts_active_down() {
+        let mut app = abc();
+        app.set_active(2);
+        let taken = app.take_tab(0).expect("tab 0");
+        assert_eq!(taken.label().title, "a");
+        assert!(taken.is_alive(), "taking a tab must not kill its child");
+        assert_eq!(titles(&app), vec!["b", "c"]);
+        assert_eq!(app.active(), 1);
+    }
+
+    #[test]
+    fn take_tab_fixes_active_for_every_position() {
+        // (active before, index taken, active after), over tabs a, b, c.
+        let cases = [
+            (0, 0, 0),
+            (0, 1, 0),
+            (0, 2, 0),
+            (1, 0, 0),
+            (1, 1, 1),
+            (1, 2, 1),
+            (2, 0, 1),
+            (2, 1, 1),
+            (2, 2, 1),
+        ];
+        for (active, idx, expected) in cases {
+            let mut app = abc();
+            app.set_active(active);
+            let _taken = app.take_tab(idx);
+            assert_eq!(app.active(), expected, "active {active}, take {idx}");
+        }
+    }
+
+    #[test]
+    fn take_only_tab_leaves_an_empty_app() {
+        let mut app = App::new();
+        spawn_named(&mut app, "a");
+        let _taken = app.take_tab(0);
+        assert!(app.tabs().is_empty());
+        assert_eq!(app.active(), 0);
+    }
+
+    #[test]
+    fn insert_tab_clamps_the_slot_and_activates_the_inserted_tab() {
+        let mut from = abc();
+        let mut to = abc();
+        to.set_active(0);
+        let moved = from.take_tab(1).expect("b");
+        let id = moved.id();
+        assert_eq!(to.insert_tab(99, moved), 3);
+        assert_eq!(titles(&to), vec!["a", "b", "c", "b"]);
+        assert_eq!(to.active(), 3);
+        assert_eq!(to.index_of(id), Some(3));
+        assert_eq!(from.index_of(id), None);
+    }
+
+    #[test]
+    fn insert_tab_at_the_front_activates_it() {
+        let mut from = abc();
+        let mut to = abc();
+        to.set_active(2);
+        let moved = from.take_tab(0).expect("a");
+        assert_eq!(to.insert_tab(0, moved), 0);
+        assert_eq!(to.active(), 0);
+    }
+
+    #[test]
+    fn insert_tab_into_an_empty_app() {
+        let mut from = abc();
+        let mut to = App::new();
+        let moved = from.take_tab(0).expect("a");
+        assert_eq!(to.insert_tab(5, moved), 0);
+        assert_eq!(titles(&to), vec!["a"]);
+        assert_eq!(to.active(), 0);
+    }
+
+    #[test]
+    fn tab_ids_are_unique_across_apps() {
+        let (a, b) = (abc(), abc());
+        let mut ids: Vec<_> = a
+            .tabs()
+            .iter()
+            .chain(b.tabs())
+            .map(PtySession::id)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 6);
     }
 
     #[test]

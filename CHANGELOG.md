@@ -4,10 +4,26 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- **Several windows, and moving a tab between them (#27, first stage).** Right-click a tab and choose **Move to New Window** to give it a window of its own, or **Move to Window: …** to send it to another vibeflow window. The session moves as it is: the running program, the scrollback and the tab's status all carry over, and nothing is restarted. A window whose last tab leaves closes; vibeflow exits when its last window closes. Dragging a tab out of the bar is the next stage and is not in this release. With more than one window open, closing a window closes only that one; when it asks for confirmation, the dialog is headed "Close this window?".
+- **Window titles name the active tab** (`<tab title> — vibeflow`), so several windows can be told apart in the taskbar and in Alt+Tab.
+- **A shortcut for About (#35).** `Ctrl+Shift+I` opens the About panel, which shows the version; pressing it again closes the panel. Rebind it with `[shortcuts] show_about`. The right-click menu shows the shortcut beside **About vibeflow**. If you already use `Ctrl+Shift+I` for another action, rebind About or turn its shortcut off with `show_about = []`.
+
+### Changed
+
+- **A close takes effect at once.** "Close anyway", and closing a window's last tab, used to take effect at the next window event.
+- **Running out of GPU memory closes the affected window** and leaves any other windows running.
+
+### Fixed
+
+- **Menu rows with a shortcut hint no longer lose their last letter.** The widest such row in each right-click menu was cut by one character ("Rename Ta" for "Rename Tab"). Menus are 10 px wider.
+
 ### Internal
 
 - **Eleven window tests now run.** The About-panel and close-confirmation tests each built a winit event loop to get a `WindowApp`, and winit allows one event loop per process, so at most one of them ran per test run and none ran in CI, which has no display; the rest returned early and counted as passed. They now use a constructor that needs no event loop, display or config file, and all eleven run everywhere.
 - **Weekly `cargo audit` in CI.** A new `Audit` workflow checks `Cargo.lock` against the RustSec advisory database every Monday, and can also be started by hand from the Actions tab. It fails on a vulnerability and on a locked version that is reported unsound or has been yanked; notices about unmaintained crates are printed without failing it. Before this the only check was an audit run by hand before publishing, which is how 0.2.2 found its six advisories. The job runs on a schedule and not on every pull request, because a new advisory concerns a dependency and not the change under review. GitHub switches scheduled workflows off in a public repository after 60 days without activity, so `cargo audit` stays a step of the release pre-flight as well.
+- **The library API changed with the window split.** `WindowApp` no longer implements winit's `ApplicationHandler`; `window_set::WindowSet` does, and `WindowApp::new` takes different arguments. `render::context_menu::tab_menu` takes the list of other windows, and `MenuAction` and `Shortcut` have new variants.
 
 ## [0.2.2] - 2026-12-12
 

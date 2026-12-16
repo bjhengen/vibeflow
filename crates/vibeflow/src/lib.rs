@@ -13,6 +13,7 @@ pub mod render;
 pub mod session;
 pub mod theme;
 pub mod window;
+pub mod window_set;
 
 // Used by window.rs to attach the embedded PNG to the winit window. `pub`
 // (not `pub(crate)`) because a fully-private module with only #[cfg(test)]
