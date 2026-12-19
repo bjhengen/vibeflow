@@ -1136,6 +1136,7 @@ impl WindowApp {
 
     /// Take in a live tab from another window: appended at the end and made
     /// active.
+    #[cfg(test)]
     pub(crate) fn adopt_tab(&mut self, session: PtySession) {
         self.adopt_tab_at(session, None);
     }
@@ -1196,7 +1197,6 @@ impl WindowApp {
 
     /// Test frame offset (inner minus outer); `frame_offset()` returns it.
     #[cfg(test)]
-    #[allow(dead_code)] // used by WindowSet in the next task
     pub(crate) fn set_frame_offset_for_test(&mut self, offset: (i32, i32)) {
         self.test_frame_offset = Some(offset);
     }
@@ -1438,7 +1438,6 @@ impl WindowApp {
 
     /// What `WindowSet` needs to know about this window's drag. `None` unless
     /// a drag has started.
-    #[allow(dead_code)] // used by WindowSet in the next task
     pub(crate) fn drag_report(&self) -> Option<DragReport> {
         let drag = self.tab_drag.filter(TabDrag::started)?;
         let screen = match (self.drag_origin, self.cursor_signed) {
@@ -1457,7 +1456,6 @@ impl WindowApp {
 
     /// The tab bar's band on screen: the window's full width, the bar's
     /// height. `None` when the window has no position or no renderer.
-    #[allow(dead_code)] // used by WindowSet in the next task
     pub(crate) fn bar_band_on_screen(&self) -> Option<tab_drag::ScreenRect> {
         let (x, y) = self.window_origin()?;
         let (width, cell_h) = self.bar_metrics()?;
@@ -1471,7 +1469,6 @@ impl WindowApp {
 
     /// The slot a tab dropped at window x `local_x` on this bar lands in.
     /// With no renderer, the end of the bar.
-    #[allow(dead_code)] // used by WindowSet in the next task
     pub(crate) fn drop_index_at(&self, local_x: i32) -> usize {
         self.tab_bar_layout()
             .map_or(self.app.tabs().len(), |layout| {
@@ -1482,7 +1479,6 @@ impl WindowApp {
     /// This window's inner position minus its outer position: how far the
     /// frame's border and title bar push the content in. `None` when the
     /// platform will not say.
-    #[allow(dead_code)] // used by WindowSet in the next task
     pub(crate) fn frame_offset(&self) -> Option<(i32, i32)> {
         #[cfg(test)]
         if let Some(offset) = self.test_frame_offset {
@@ -1496,7 +1492,6 @@ impl WindowApp {
 
     /// Mark whether a release now would take the dragged tab out of this bar.
     /// Repaints only when the value changes.
-    #[allow(dead_code)] // used by WindowSet in the next task
     pub(crate) fn set_drag_leaving(&mut self, leaving: bool) {
         if self.drag_leaving == leaving {
             return;
@@ -1507,7 +1502,6 @@ impl WindowApp {
 
     /// Show (or hide, with `None`) where a tab from another window would land
     /// in this bar. Repaints only when the value changes.
-    #[allow(dead_code)] // used by WindowSet in the next task
     pub(crate) fn set_drop_marker(&mut self, at: Option<usize>) {
         if self.drop_marker == at {
             return;
@@ -1517,7 +1511,6 @@ impl WindowApp {
     }
 
     /// True when a `TabDropped(tab)` is queued and not yet taken.
-    #[allow(dead_code)] // used by WindowSet in the next task
     pub(crate) fn has_pending_drop(&self, tab: TabId) -> bool {
         self.requests.contains(&WindowRequest::TabDropped(tab))
     }

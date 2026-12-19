@@ -18,6 +18,7 @@ use crate::clipboard::ClipboardReader;
 use crate::config::{AppUserEvent, Config, ConfigError};
 use crate::render::Renderer;
 use crate::session::TabId;
+use crate::tab_drag::{self, DragPhase, DropOutcome};
 use crate::window::{NewWindowSpec, WindowApp, WindowRequest};
 
 /// A "Move to New Window" that is waiting for its OS window.
@@ -25,6 +26,19 @@ struct PendingMove {
     tab: TabId,
     from: WindowId,
     spec: NewWindowSpec,
+}
+
+/// The cross-window part of a tab drag.
+#[derive(Debug, Clone, Copy)]
+struct CrossDrag {
+    tab: TabId,
+    source: WindowId,
+    /// Screen position from the latest report.
+    screen: Option<(i32, i32)>,
+    phase: DragPhase,
+    source_tabs: usize,
+    /// The window and gap a release now would join.
+    target: Option<(WindowId, usize)>,
 }
 
 /// Every open window, plus what is shared between them: the config, the
@@ -44,6 +58,11 @@ pub struct WindowSet {
     clipboard_reader: Option<ClipboardReader>,
     /// Taken when the config watcher starts.
     watcher_proxy: Option<EventLoopProxy<AppUserEvent>>,
+    /// Windows the cursor is inside, oldest entry first, from their
+    /// `CursorEntered` and `CursorLeft` events.
+    hovered: Vec<WindowId>,
+    /// A tab drag that has started in some window, as the top layer sees it.
+    drag: Option<CrossDrag>,
 }
 
 impl WindowSet {
@@ -70,6 +89,8 @@ impl WindowSet {
             config_errors,
             clipboard_reader,
             watcher_proxy: Some(proxy),
+            hovered: Vec::new(),
+            drag: None,
         }
     }
 
@@ -85,6 +106,8 @@ impl WindowSet {
             config_errors: Vec::new(),
             clipboard_reader: None,
             watcher_proxy: None,
+            hovered: Vec::new(),
+            drag: None,
         }
     }
 
@@ -93,6 +116,13 @@ impl WindowSet {
         window.config_reloaded(&self.config, self.config_errors.clone());
         self.windows.push((id, window));
         self.started = true;
+    }
+
+    fn window(&self, id: WindowId) -> Option<&WindowApp> {
+        self.windows
+            .iter()
+            .find(|(window_id, _)| *window_id == id)
+            .map(|(_, window)| window)
     }
 
     fn window_mut(&mut self, id: WindowId) -> Option<&mut WindowApp> {
@@ -112,6 +142,155 @@ impl WindowSet {
     fn dispatch_window_event(&mut self, id: WindowId, event: WindowEvent) {
         if let Some(window) = self.window_mut(id) {
             window.handle_window_event(event);
+        }
+    }
+
+    /// Everything `window_event` does before `finish`, with no event loop:
+    /// note where the cursor is, hand the event to its window, then update
+    /// the cross-window drag.
+    fn handle_event(&mut self, id: WindowId, event: WindowEvent) {
+        self.note_cursor_presence(id, &event);
+        self.dispatch_window_event(id, event);
+        self.update_drag(id);
+    }
+
+    /// Keep `hovered` in step with the cursor entering and leaving windows.
+    /// Tracked at all times, not only during a drag.
+    fn note_cursor_presence(&mut self, id: WindowId, event: &WindowEvent) {
+        match event {
+            WindowEvent::CursorEntered { .. } => {
+                // Once per window, latest entry last.
+                self.hovered.retain(|hovered| *hovered != id);
+                self.hovered.push(id);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.hovered.retain(|hovered| *hovered != id);
+            }
+            _ => {}
+        }
+    }
+
+    /// The one place that answers "which other window is the cursor over":
+    /// the most recently entered window other than `source` that is still
+    /// open and not about to close.
+    fn window_under_cursor(&self, source: WindowId) -> Option<WindowId> {
+        self.hovered.iter().rev().copied().find(|id| {
+            *id != source && self.position_of(*id).is_some() && !self.closing.contains(id)
+        })
+    }
+
+    /// Bring the cross-window drag up to date after an event for window
+    /// `id`. The source's report creates or refreshes the drag; no report
+    /// from the source means the drag ended, unless its release left a drop
+    /// for `carry_out_requests` to carry out, which needs the stored target.
+    /// Whichever window the event was for, a live drag's target is then
+    /// worked out again from the stored screen position, since the target's
+    /// own enter and leave events can come between the source's moves.
+    fn update_drag(&mut self, id: WindowId) {
+        if self.drag.map_or(true, |drag| drag.source == id) {
+            let report = self.window(id).and_then(WindowApp::drag_report);
+            match (report, self.drag) {
+                (Some(report), _) => {
+                    // The target is worked out again just below.
+                    self.drag = Some(CrossDrag {
+                        tab: report.tab,
+                        source: id,
+                        screen: report.screen,
+                        phase: report.phase,
+                        source_tabs: report.source_tabs,
+                        target: None,
+                    });
+                }
+                (None, Some(drag)) => {
+                    let drop_pending = self
+                        .window(id)
+                        .is_some_and(|window| window.has_pending_drop(drag.tab));
+                    if !drop_pending {
+                        self.clear_drag();
+                    }
+                    return;
+                }
+                (None, None) => return,
+            }
+        }
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let target = self.find_target(&drag);
+        self.apply_target(target);
+    }
+
+    /// The window and gap a release of `drag` now would join: only off the
+    /// bar, with a known screen position, over another window's tab bar.
+    fn find_target(&self, drag: &CrossDrag) -> Option<(WindowId, usize)> {
+        if drag.phase != DragPhase::OffBar {
+            return None;
+        }
+        let screen = drag.screen?;
+        let candidate = self.window_under_cursor(drag.source)?;
+        let window = self.window(candidate)?;
+        // A round trip to the X server: asked only for a hovered candidate.
+        let band = window.bar_band_on_screen()?;
+        if !band.contains(screen) {
+            return None;
+        }
+        Some((candidate, window.drop_index_at(screen.0 - band.x)))
+    }
+
+    /// Store `target` in the drag, show its marker in the target window and
+    /// in no other, and tell the source whether a release now takes the tab
+    /// out of its bar. The window setters repaint only on change.
+    fn apply_target(&mut self, target: Option<(WindowId, usize)>) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        drag.target = target;
+        let drag = *drag;
+        for (id, window) in &mut self.windows {
+            let gap = target
+                .filter(|(window, _)| window == id)
+                .map(|(_, gap)| gap);
+            window.set_drop_marker(gap);
+        }
+        if let Some(source) = self.window_mut(drag.source) {
+            source.set_drag_leaving(tab_drag::would_leave(
+                drag.phase,
+                target.is_some(),
+                drag.source_tabs,
+            ));
+        }
+    }
+
+    /// Forget the cross-window drag: no marker in any window and no leaving
+    /// flag in its source.
+    fn clear_drag(&mut self) {
+        let drag = self.drag.take();
+        for (_, window) in &mut self.windows {
+            window.set_drop_marker(None);
+        }
+        if let Some(source) = drag.and_then(|drag| self.window_mut(drag.source)) {
+            source.set_drag_leaving(false);
+        }
+    }
+
+    /// After windows were dropped: forget them as hovered, and settle a drag
+    /// that named one. A drag whose source is gone ends; a drag whose target
+    /// is gone loses only the target.
+    fn forget_closed_windows(&mut self) {
+        let open: Vec<WindowId> = self.windows.iter().map(|(id, _)| *id).collect();
+        self.hovered.retain(|id| open.contains(id));
+        let Some(drag) = self.drag else {
+            return;
+        };
+        if !open.contains(&drag.source) {
+            self.clear_drag();
+            return;
+        }
+        if drag
+            .target
+            .is_some_and(|(target, _)| !open.contains(&target))
+        {
+            self.apply_target(None);
         }
     }
 
@@ -183,6 +362,7 @@ impl WindowSet {
     fn carry_out_requests(&mut self) -> Vec<PendingMove> {
         let mut moves = Vec::new();
         let mut new_window_moves = Vec::new();
+        let mut drops = Vec::new();
         for (id, window) in &mut self.windows {
             for request in window.take_requests() {
                 match request {
@@ -193,9 +373,9 @@ impl WindowSet {
                     WindowRequest::MoveTabToNewWindow(tab) => {
                         new_window_moves.push((tab, *id));
                     }
-                    WindowRequest::TabDropped(_) => {
-                        // Carried out in the next task.
-                    }
+                    // Carried out once every window's requests are in, so a
+                    // target that asked to close in this pass is known.
+                    WindowRequest::TabDropped(tab) => drops.push((tab, *id)),
                 }
             }
         }
@@ -207,7 +387,7 @@ impl WindowSet {
             self.transfer(tab, from, to);
         }
         let open_windows = self.windows.len();
-        let pending = new_window_moves
+        let mut pending: Vec<PendingMove> = new_window_moves
             .into_iter()
             .filter_map(|(tab, from)| {
                 let source = self.window_mut(from)?;
@@ -218,7 +398,81 @@ impl WindowSet {
                 })
             })
             .collect();
+        for (tab, from) in drops {
+            pending.extend(self.carry_out_drop(tab, from, open_windows));
+        }
         pending
+    }
+
+    /// Carry out the release of a tab dragged off the bar of window `from`:
+    /// join the bar it was dropped on, ask for a window under the cursor, or
+    /// do nothing. The drag ends in every case.
+    fn carry_out_drop(
+        &mut self,
+        tab: TabId,
+        from: WindowId,
+        open_windows: usize,
+    ) -> Option<PendingMove> {
+        let drag = self
+            .drag
+            .filter(|drag| drag.tab == tab && drag.source == from);
+        self.clear_drag();
+        let Some(drag) = drag else {
+            tracing::debug!(
+                ?tab,
+                ?from,
+                "a tab drop with no drag behind it; ignoring it"
+            );
+            return None;
+        };
+        match tab_drag::drop_outcome(drag.phase, drag.target, drag.source_tabs) {
+            DropOutcome::Join { window, index } => {
+                // A tab moved into a window that is about to close would end with it.
+                if self.closing.contains(&window) {
+                    tracing::debug!(
+                        ?tab,
+                        ?from,
+                        to = ?window,
+                        "a tab dropped on a closing window stays where it is"
+                    );
+                    return None;
+                }
+                if self.transfer_at(tab, from, window, Some(index)) {
+                    tracing::info!(?tab, ?from, to = ?window, index, "dropped a tab on another window's bar");
+                }
+                None
+            }
+            DropOutcome::NewWindow => {
+                let source = self.window(from)?;
+                if !source.can_detach(tab) {
+                    tracing::debug!(?tab, ?from, "a dropped tab cannot leave its window");
+                    return None;
+                }
+                let position = match (drag.screen, source.frame_offset()) {
+                    (Some(screen), Some(frame_offset)) => source.bar_band_on_screen().map(|band| {
+                        tab_drag::dropped_window_position(screen, frame_offset, band.h)
+                    }),
+                    _ => None,
+                };
+                let spec = match position {
+                    Some(position) => NewWindowSpec {
+                        inner_size: source.inner_size_for_new_window(),
+                        position: Some(position),
+                    },
+                    None => source.new_window_spec(open_windows),
+                };
+                tracing::info!(
+                    ?tab,
+                    ?from,
+                    "dropped a tab off its bar; opening a window for it"
+                );
+                Some(PendingMove { tab, from, spec })
+            }
+            DropOutcome::Stay => {
+                tracing::debug!(?tab, ?from, "a dropped tab has nowhere to go; it stays");
+                None
+            }
+        }
     }
 
     /// Drop every window that asked to close. A separate step from
@@ -234,6 +488,7 @@ impl WindowSet {
             }
             !close
         });
+        self.forget_closed_windows();
     }
 
     /// Finish a "Move to New Window" once its OS window was (or was not)
@@ -254,13 +509,20 @@ impl WindowSet {
         }
     }
 
-    /// Move the live tab `tab` from window `from` to window `to`. Returns
-    /// `false`, with nothing changed, when the windows are the same, either
-    /// does not exist, or `from` does not hold the tab. Both windows are
-    /// found before the tab leaves the source, and nothing after that can
+    /// Move the live tab `tab` from window `from` to the end of window `to`'s
+    /// bar; see `transfer_at`.
+    fn transfer(&mut self, tab: TabId, from: WindowId, to: WindowId) -> bool {
+        self.transfer_at(tab, from, to, None)
+    }
+
+    /// Move the live tab `tab` from window `from` to window `to`, at slot
+    /// `at` of its bar (the end when `None`), and make it active there.
+    /// Returns `false`, with nothing changed, when the windows are the same,
+    /// either does not exist, or `from` does not hold the tab. Both windows
+    /// are found before the tab leaves the source, and nothing after that can
     /// fail, so a move never drops a tab. A source left empty is closed later
     /// by `close_empty_windows`.
-    fn transfer(&mut self, tab: TabId, from: WindowId, to: WindowId) -> bool {
+    fn transfer_at(&mut self, tab: TabId, from: WindowId, to: WindowId, at: Option<usize>) -> bool {
         let (Some(from_at), Some(to_at)) = (self.position_of(from), self.position_of(to)) else {
             return false;
         };
@@ -271,7 +533,7 @@ impl WindowSet {
             return false;
         };
         let target = &mut self.windows[to_at].1;
-        target.adopt_tab(session);
+        target.adopt_tab_at(session, at);
         target.focus_window();
         tracing::info!(?tab, ?from, ?to, "moved a tab to another window");
         true
@@ -293,6 +555,7 @@ impl WindowSet {
             }
             !empty
         });
+        self.forget_closed_windows();
     }
 
     /// True once a window was opened and none is left.
@@ -374,7 +637,7 @@ impl ApplicationHandler<AppUserEvent> for WindowSet {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        self.dispatch_window_event(id, event);
+        self.handle_event(id, event);
         self.finish(event_loop);
     }
 
@@ -780,5 +1043,307 @@ mod tests {
         set.close_empty_windows();
         assert!(set.window_ids().is_empty());
         assert!(set.should_exit());
+    }
+
+    // ---- stage 2: a tab dragged between windows ----
+
+    use crate::render::tabs::tab_bar_height_px;
+    use crate::tab_drag::dropped_window_position;
+    use winit::event::DeviceId;
+
+    /// The tab bar's height at the test cell height of 20 px.
+    fn h() -> i32 {
+        tab_bar_height_px(20) as i32
+    }
+
+    /// Give window `id` test geometry: inner top-left at `origin`, 800 px
+    /// wide, 20 px cells, and a (5, 29) frame offset.
+    fn place(set: &mut WindowSet, id: u64, origin: (i32, i32)) {
+        let window = set.window_mut(win(id)).unwrap();
+        window.set_geometry_for_test(origin, 800, 20);
+        window.set_frame_offset_for_test((5, 29));
+    }
+
+    /// Press tab 0 of window `id`, move the cursor to window position
+    /// `local`, and let the top layer read the drag.
+    fn drag_off(set: &mut WindowSet, id: u64, local: (i32, i32)) {
+        let window = set.window_mut(win(id)).unwrap();
+        window.press_tab_for_test(0);
+        window.move_cursor_for_test(local);
+        set.update_drag(win(id));
+    }
+
+    /// Move window `id`'s cursor (already dragging) to `local`, then let the
+    /// top layer read the drag.
+    fn drag_to(set: &mut WindowSet, id: u64, local: (i32, i32)) {
+        set.window_mut(win(id)).unwrap().move_cursor_for_test(local);
+        set.update_drag(win(id));
+    }
+
+    fn enter(set: &mut WindowSet, id: u64) {
+        set.handle_event(
+            win(id),
+            WindowEvent::CursorEntered {
+                device_id: DeviceId::dummy(),
+            },
+        );
+    }
+
+    fn leave(set: &mut WindowSet, id: u64) {
+        set.handle_event(
+            win(id),
+            WindowEvent::CursorLeft {
+                device_id: DeviceId::dummy(),
+            },
+        );
+    }
+
+    /// Windows 1 and 2 with the given tab counts, placed at (0, 0) and
+    /// (1000, 0).
+    fn two_placed(tabs_1: usize, tabs_2: usize) -> WindowSet {
+        let mut set = set_with(&[(1, tabs_1), (2, tabs_2)]);
+        place(&mut set, 1, (0, 0));
+        place(&mut set, 2, (1000, 0));
+        set
+    }
+
+    fn marker(set: &mut WindowSet, id: u64) -> Option<usize> {
+        set.window_mut(win(id)).unwrap().drop_marker()
+    }
+
+    fn leaving(set: &mut WindowSet, id: u64) -> bool {
+        set.window_mut(win(id)).unwrap().drag_leaving()
+    }
+
+    fn release(set: &mut WindowSet, id: u64) {
+        set.window_mut(win(id)).unwrap().release_left_for_test();
+    }
+
+    #[test]
+    fn hovering_is_tracked_by_enter_and_leave() {
+        let mut set = set_with(&[(1, 1), (2, 1)]);
+        enter(&mut set, 2);
+        assert_eq!(set.window_under_cursor(win(1)), Some(win(2)));
+        assert_eq!(
+            set.window_under_cursor(win(2)),
+            None,
+            "a window is never under itself"
+        );
+        leave(&mut set, 2);
+        assert_eq!(set.window_under_cursor(win(1)), None);
+    }
+
+    #[test]
+    fn a_drag_over_another_bar_sets_its_marker_and_dims_the_source() {
+        let mut set = two_placed(2, 1);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1010, 10));
+        assert_eq!(marker(&mut set, 2), Some(0));
+        assert!(leaving(&mut set, 1));
+    }
+
+    #[test]
+    fn geometry_alone_is_not_enough() {
+        let mut set = two_placed(2, 1);
+        drag_off(&mut set, 1, (1010, 10));
+        assert_eq!(marker(&mut set, 1), None);
+        assert_eq!(marker(&mut set, 2), None);
+        assert!(leaving(&mut set, 1), "two tabs: a release opens a window");
+    }
+
+    #[test]
+    fn hover_alone_is_not_enough() {
+        let mut set = two_placed(2, 1);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1010, 300));
+        assert_eq!(marker(&mut set, 1), None);
+        assert_eq!(marker(&mut set, 2), None);
+    }
+
+    #[test]
+    fn the_marker_is_cleared_when_the_cursor_leaves_the_bar() {
+        let mut set = two_placed(2, 1);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1010, 10));
+        assert_eq!(marker(&mut set, 2), Some(0));
+        leave(&mut set, 2);
+        assert_eq!(marker(&mut set, 2), None);
+    }
+
+    #[test]
+    fn the_marker_follows_the_gap() {
+        let mut set = two_placed(2, 3);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1010, 10));
+        assert_eq!(marker(&mut set, 2), Some(0));
+        drag_to(&mut set, 1, (1450, 10));
+        assert_eq!(marker(&mut set, 2), Some(2));
+        drag_to(&mut set, 1, (1760, 10));
+        assert_eq!(marker(&mut set, 2), Some(3), "past the last tab");
+    }
+
+    #[test]
+    fn a_drop_on_a_bar_joins_at_the_marker_and_activates() {
+        let mut set = two_placed(2, 2);
+        let tab = first_tab(&mut set, 1);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1200, 10));
+        assert_eq!(marker(&mut set, 2), Some(1));
+        release(&mut set, 1);
+        assert!(!settle(&mut set));
+        assert_eq!((tab_count(&mut set, 1), tab_count(&mut set, 2)), (1, 3));
+        let target = set.window_mut(win(2)).unwrap().app();
+        assert_eq!(target.index_of(tab), Some(1));
+        assert_eq!(target.active(), 1);
+        assert_eq!(marker(&mut set, 2), None);
+        assert!(!leaving(&mut set, 1));
+        assert!(set.drag.is_none());
+    }
+
+    #[test]
+    fn dropping_a_windows_only_tab_on_a_bar_closes_the_emptied_window() {
+        let mut set = two_placed(1, 1);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1010, 10));
+        assert_eq!(marker(&mut set, 2), Some(0));
+        release(&mut set, 1);
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(2)]);
+        assert!(!set.should_exit());
+    }
+
+    #[test]
+    fn a_drop_on_nothing_asks_for_a_window_under_the_cursor() {
+        let mut set = set_with(&[(1, 2)]);
+        place(&mut set, 1, (0, 0));
+        let tab = first_tab(&mut set, 1);
+        drag_off(&mut set, 1, (300, 400));
+        release(&mut set, 1);
+        let pending = set.carry_out_requests();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].tab, pending[0].from), (tab, win(1)));
+        assert_eq!(
+            pending[0].spec.position,
+            Some(dropped_window_position((300, 400), (5, 29), h()))
+        );
+        assert_eq!(tab_count(&mut set, 1), 2);
+        assert_eq!(set.window_mut(win(1)).unwrap().app().index_of(tab), Some(0));
+    }
+
+    #[test]
+    fn a_lone_tab_dropped_on_nothing_changes_nothing() {
+        let mut set = set_with(&[(1, 1)]);
+        place(&mut set, 1, (0, 0));
+        drag_off(&mut set, 1, (300, 400));
+        release(&mut set, 1);
+        assert!(set.carry_out_requests().is_empty(), "no PendingMove");
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(1)]);
+        assert_eq!(tab_count(&mut set, 1), 1);
+    }
+
+    #[test]
+    fn a_target_that_closes_mid_drag_clears_the_drag() {
+        let mut set = two_placed(2, 2);
+        let tab = first_tab(&mut set, 1);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1200, 10));
+        assert_eq!(marker(&mut set, 2), Some(1));
+        set.window_mut(win(2))
+            .unwrap()
+            .request(WindowRequest::CloseWindow);
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(1)]);
+        assert!(set.drag.is_some_and(|drag| drag.target.is_none()));
+        release(&mut set, 1);
+        let pending = set.carry_out_requests();
+        assert_eq!(pending.len(), 1, "a new window, not a join");
+        assert_eq!(pending[0].tab, tab);
+    }
+
+    #[test]
+    fn a_source_that_closes_mid_drag_clears_everything() {
+        let mut set = two_placed(2, 2);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1200, 10));
+        assert_eq!(marker(&mut set, 2), Some(1));
+        set.window_mut(win(1))
+            .unwrap()
+            .request(WindowRequest::CloseWindow);
+        assert!(!settle(&mut set));
+        assert_eq!(marker(&mut set, 2), None);
+        assert!(set.drag.is_none());
+    }
+
+    #[test]
+    fn ending_the_drag_clears_marker_and_dim() {
+        let mut set = two_placed(2, 2);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1200, 10));
+        assert_eq!(marker(&mut set, 2), Some(1));
+        assert!(set.window_mut(win(1)).unwrap().press_escape_for_test());
+        set.update_drag(win(1));
+        assert_eq!(marker(&mut set, 2), None);
+        assert!(!leaving(&mut set, 1));
+        assert!(set.drag.is_none());
+    }
+
+    #[test]
+    fn a_drop_into_a_closing_window_leaves_the_tab_in_its_source() {
+        let mut set = two_placed(2, 1);
+        let tab = first_tab(&mut set, 1);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1010, 10));
+        assert_eq!(marker(&mut set, 2), Some(0));
+        set.window_mut(win(2))
+            .unwrap()
+            .request(WindowRequest::CloseWindow);
+        release(&mut set, 1);
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_ids(), vec![win(1)]);
+        assert_eq!(tab_count(&mut set, 1), 2);
+        assert!(set
+            .window_mut(win(1))
+            .unwrap()
+            .app()
+            .index_of(tab)
+            .is_some());
+    }
+
+    #[test]
+    fn the_release_keeps_the_target_until_the_drop_is_carried_out() {
+        let mut set = two_placed(2, 2);
+        let tab = first_tab(&mut set, 1);
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1200, 10));
+        assert_eq!(marker(&mut set, 2), Some(1));
+        release(&mut set, 1);
+        set.update_drag(win(1));
+        assert!(set
+            .drag
+            .is_some_and(|drag| drag.target == Some((win(2), 1))));
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_mut(win(2)).unwrap().app().index_of(tab), Some(1));
+    }
+
+    #[test]
+    fn a_closing_window_is_never_a_target() {
+        let mut set = two_placed(2, 1);
+        enter(&mut set, 2);
+        set.closing.push(win(2));
+        drag_off(&mut set, 1, (1010, 10));
+        assert_eq!(marker(&mut set, 2), None);
+    }
+
+    #[test]
+    fn a_stray_drop_request_does_nothing() {
+        let mut set = set_with(&[(1, 2), (2, 1)]);
+        let tab = first_tab(&mut set, 1);
+        set.window_mut(win(1))
+            .unwrap()
+            .request(WindowRequest::TabDropped(tab));
+        assert!(set.carry_out_requests().is_empty());
+        assert_eq!((tab_count(&mut set, 1), tab_count(&mut set, 2)), (2, 1));
+        assert_eq!(set.window_mut(win(1)).unwrap().app().index_of(tab), Some(0));
     }
 }
