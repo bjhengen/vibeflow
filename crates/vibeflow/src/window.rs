@@ -335,6 +335,9 @@ pub struct WindowApp {
     /// Gap where a tab dragged from another window would land in this bar.
     /// Set by `WindowSet`; drawn by the renderer.
     drop_marker: Option<usize>,
+    /// The cursor is over another vibeflow window: a drag from this window
+    /// is off its bar there. Set by `WindowSet`; read by the next cursor move.
+    over_other_window: bool,
     /// Test stand-in for the window origin, surface width and cell height.
     #[cfg(test)]
     test_geometry: Option<TestGeometry>,
@@ -986,6 +989,7 @@ impl WindowApp {
             swallow_next_left_release: false,
             drag_leaving: false,
             drop_marker: None,
+            over_other_window: false,
             #[cfg(test)]
             test_geometry: None,
             #[cfg(test)]
@@ -1510,6 +1514,12 @@ impl WindowApp {
         self.request_redraw_if_attached();
     }
 
+    /// Note whether the cursor is over another vibeflow window. No repaint:
+    /// the drag reads it at the next cursor move.
+    pub(crate) fn set_over_other_window(&mut self, over: bool) {
+        self.over_other_window = over;
+    }
+
     /// True when a `TabDropped(tab)` is queued and not yet taken.
     pub(crate) fn has_pending_drop(&self, tab: TabId) -> bool {
         self.requests.contains(&WindowRequest::TabDropped(tab))
@@ -1586,7 +1596,13 @@ impl WindowApp {
             win_w: width as i32,
         };
         // The slot follows x only, clamped to the window's left edge.
-        let step = drag.on_cursor(pos, geometry, idx, layout.slot_at_x(px));
+        let step = drag.on_cursor(
+            pos,
+            geometry,
+            idx,
+            layout.slot_at_x(px),
+            self.over_other_window,
+        );
         if step.started_now {
             self.cancel_rename();
             // The drag owns the mouse from here on. A context menu opened by

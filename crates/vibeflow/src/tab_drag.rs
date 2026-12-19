@@ -91,22 +91,35 @@ impl TabDrag {
 
     /// Feeds one cursor position (window-local, may be negative). `current_idx`
     /// is the tab's slot now; `slot` is `TabBarLayout::slot_at_x` of the
-    /// cursor x clamped to 0.
+    /// cursor x clamped to 0. `over_other_window` is true while the cursor is
+    /// over another vibeflow window.
+    ///
+    /// The phase rules, all only with `cross_window`:
+    /// - Off the bar is entered (from `Armed` too, which starts the drag)
+    ///   when the cursor is more than one bar height above the bar, more
+    ///   than one bar height below its bottom edge (`y >= 2 * bar_h`), or
+    ///   more than one bar height past the window's left or right edge; or
+    ///   at once, wherever it is, while it is over another window.
+    /// - Off the bar is left when the cursor is back in the bar's band, but
+    ///   never while it is over another window.
     pub fn on_cursor(
         &mut self,
         pos: (i32, i32),
         geom: DragGeometry,
         current_idx: usize,
         slot: Option<usize>,
+        over_other_window: bool,
     ) -> DragStep {
         let (x, y) = pos;
         let before = self.phase;
-        let off_enter = self.cross_window
-            && (y < -geom.bar_h
-                || y >= 2 * geom.bar_h
-                || x < -geom.bar_h
-                || x >= geom.win_w + geom.bar_h);
-        let in_band = (0..geom.bar_h).contains(&y) && (0..geom.win_w).contains(&x);
+        let over = self.cross_window && over_other_window;
+        let off_enter = over
+            || (self.cross_window
+                && (y < -geom.bar_h
+                    || y >= 2 * geom.bar_h
+                    || x < -geom.bar_h
+                    || x >= geom.win_w + geom.bar_h));
+        let in_band = !over && (0..geom.bar_h).contains(&y) && (0..geom.win_w).contains(&x);
 
         match self.phase {
             DragPhase::Armed => {
@@ -248,7 +261,7 @@ mod tests {
     #[test]
     fn below_the_threshold_nothing_starts() {
         let mut d = TabDrag::new(tab(1), 100, 3, true);
-        let s = d.on_cursor((103, 10), G, 1, Some(1));
+        let s = d.on_cursor((103, 10), G, 1, Some(1), false);
         assert_eq!(
             s,
             DragStep {
@@ -262,46 +275,49 @@ mod tests {
     #[test]
     fn a_small_vertical_wobble_does_not_start_a_drag() {
         let mut d = TabDrag::new(tab(1), 100, 3, true);
-        d.on_cursor((101, 59), G, 1, Some(1)); // 29 px below the bar bottom
+        d.on_cursor((101, 59), G, 1, Some(1), false); // 29 px below the bar bottom
         assert!(!d.started());
     }
     #[test]
     fn four_pixels_sideways_starts_in_the_bar_and_moves_by_slot() {
         let mut d = TabDrag::new(tab(1), 100, 3, true);
-        let s = d.on_cursor((104, 10), G, 1, Some(1));
+        let s = d.on_cursor((104, 10), G, 1, Some(1), false);
         assert!(s.started_now && s.moved.is_none());
-        assert_eq!(d.on_cursor((300, 10), G, 1, Some(2)).moved, Some((1, 2)));
-        assert_eq!(d.on_cursor((310, 10), G, 2, Some(2)).moved, None);
+        assert_eq!(
+            d.on_cursor((300, 10), G, 1, Some(2), false).moved,
+            Some((1, 2))
+        );
+        assert_eq!(d.on_cursor((310, 10), G, 2, Some(2), false).moved, None);
     }
     #[test]
     fn a_straight_pull_down_starts_off_the_bar() {
         let mut d = TabDrag::new(tab(1), 100, 3, true);
-        let s = d.on_cursor((100, 60), G, 1, Some(1));
+        let s = d.on_cursor((100, 60), G, 1, Some(1), false);
         assert!(s.started_now && s.phase_changed);
         assert_eq!(d.phase(), DragPhase::OffBar);
     }
     #[test]
     fn a_cursor_above_the_window_is_off_the_bar() {
         let mut d = TabDrag::new(tab(1), 100, 3, true);
-        d.on_cursor((100, -31), G, 1, Some(1));
+        d.on_cursor((100, -31), G, 1, Some(1), false);
         assert_eq!(d.phase(), DragPhase::OffBar);
     }
     #[test]
     fn past_the_left_and_right_edges_is_off_the_bar() {
         for x in [-31, 830] {
             let mut d = TabDrag::new(tab(1), 100, 3, true);
-            d.on_cursor((x, 10), G, 1, None);
+            d.on_cursor((x, 10), G, 1, None, false);
             assert_eq!(d.phase(), DragPhase::OffBar, "x = {x}");
         }
     }
     #[test]
     fn off_the_bar_freezes_the_order_until_back_in_the_band() {
         let mut d = TabDrag::new(tab(1), 100, 3, true);
-        d.on_cursor((100, 60), G, 1, Some(1));
-        assert_eq!(d.on_cursor((700, 60), G, 1, Some(2)).moved, None);
-        assert_eq!(d.on_cursor((700, 45), G, 1, Some(2)).moved, None); // between the thresholds
+        d.on_cursor((100, 60), G, 1, Some(1), false);
+        assert_eq!(d.on_cursor((700, 60), G, 1, Some(2), false).moved, None);
+        assert_eq!(d.on_cursor((700, 45), G, 1, Some(2), false).moved, None); // between the thresholds
         assert_eq!(d.phase(), DragPhase::OffBar);
-        let back = d.on_cursor((700, 29), G, 1, Some(2));
+        let back = d.on_cursor((700, 29), G, 1, Some(2), false);
         assert!(back.phase_changed);
         assert_eq!(back.moved, Some((1, 2)));
         assert_eq!(d.phase(), DragPhase::InBar);
@@ -309,17 +325,41 @@ mod tests {
     #[test]
     fn in_the_bar_does_not_flicker_at_the_band_edge() {
         let mut d = TabDrag::new(tab(1), 100, 3, true);
-        d.on_cursor((104, 10), G, 1, Some(1));
-        d.on_cursor((104, 45), G, 1, Some(1));
+        d.on_cursor((104, 10), G, 1, Some(1), false);
+        d.on_cursor((104, 45), G, 1, Some(1), false);
         assert_eq!(d.phase(), DragPhase::InBar);
     }
     #[test]
     fn without_positions_the_drag_never_leaves_the_bar() {
         let mut d = TabDrag::new(tab(1), 100, 3, false);
-        d.on_cursor((100, 500), G, 1, Some(1));
+        d.on_cursor((100, 500), G, 1, Some(1), false);
         assert_eq!(d.phase(), DragPhase::Armed);
-        d.on_cursor((104, 500), G, 1, Some(1));
+        d.on_cursor((104, 500), G, 1, Some(1), false);
         assert_eq!(d.phase(), DragPhase::InBar);
+    }
+    #[test]
+    fn over_another_window_an_armed_press_starts_off_the_bar() {
+        let mut d = TabDrag::new(tab(1), 100, 3, true);
+        let s = d.on_cursor((100, 40), G, 1, Some(1), true); // inside the hysteresis zone
+        assert!(s.started_now);
+        assert_eq!(d.phase(), DragPhase::OffBar);
+    }
+    #[test]
+    fn over_another_window_the_drag_cannot_re_enter_the_bar() {
+        let mut d = TabDrag::new(tab(1), 100, 3, true);
+        d.on_cursor((100, 60), G, 1, Some(1), false);
+        assert_eq!(d.phase(), DragPhase::OffBar);
+        let over = d.on_cursor((700, 29), G, 1, Some(2), true);
+        assert_eq!(over.moved, None);
+        assert_eq!(d.phase(), DragPhase::OffBar);
+        d.on_cursor((700, 29), G, 1, Some(2), false);
+        assert_eq!(d.phase(), DragPhase::InBar);
+    }
+    #[test]
+    fn the_flag_is_ignored_without_positions() {
+        let mut d = TabDrag::new(tab(1), 100, 3, false);
+        d.on_cursor((100, 40), G, 1, Some(1), true);
+        assert_eq!(d.phase(), DragPhase::Armed);
     }
     #[test]
     fn a_changed_tab_list_invalidates_the_drag() {

@@ -155,8 +155,10 @@ impl WindowSet {
     }
 
     /// Keep `hovered` in step with the cursor entering and leaving windows.
-    /// Tracked at all times, not only during a drag.
+    /// Tracked at all times, not only during a drag. When it changes, every
+    /// window learns whether the cursor is over another one.
     fn note_cursor_presence(&mut self, id: WindowId, event: &WindowEvent) {
+        let before = self.hovered.clone();
         match event {
             WindowEvent::CursorEntered { .. } => {
                 // Once per window, latest entry last.
@@ -166,7 +168,23 @@ impl WindowSet {
             WindowEvent::CursorLeft { .. } => {
                 self.hovered.retain(|hovered| *hovered != id);
             }
-            _ => {}
+            _ => return,
+        }
+        if self.hovered != before {
+            self.refresh_over_other_window();
+        }
+    }
+
+    /// Tell every window whether the cursor is over another vibeflow window,
+    /// which puts a drag from it off its bar. With one window, always false.
+    fn refresh_over_other_window(&mut self) {
+        let over: Vec<bool> = self
+            .windows
+            .iter()
+            .map(|(id, _)| self.window_under_cursor(*id).is_some())
+            .collect();
+        for ((_, window), over) in self.windows.iter_mut().zip(over) {
+            window.set_over_other_window(over);
         }
     }
 
@@ -273,12 +291,17 @@ impl WindowSet {
         }
     }
 
-    /// After windows were dropped: forget them as hovered, and settle a drag
+    /// After windows were dropped: forget them as hovered (telling the rest
+    /// whether the cursor is still over another window), and settle a drag
     /// that named one. A drag whose source is gone ends; a drag whose target
     /// is gone loses only the target.
     fn forget_closed_windows(&mut self) {
         let open: Vec<WindowId> = self.windows.iter().map(|(id, _)| *id).collect();
+        let hovered_before = self.hovered.len();
         self.hovered.retain(|id| open.contains(id));
+        if self.hovered.len() != hovered_before {
+            self.refresh_over_other_window();
+        }
         let Some(drag) = self.drag else {
             return;
         };
@@ -1333,6 +1356,60 @@ mod tests {
         set.closing.push(win(2));
         drag_off(&mut set, 1, (1010, 10));
         assert_eq!(marker(&mut set, 2), None);
+    }
+
+    fn phase(set: &mut WindowSet, id: u64) -> Option<DragPhase> {
+        set.window_mut(win(id))
+            .unwrap()
+            .drag_report()
+            .map(|report| report.phase)
+    }
+
+    /// Window 1 at (0, 0) with two tabs; window 2 one tab, at (32, 32) as a
+    /// "Move to New Window" places it, so its bar (screen y 32..80) lies
+    /// inside window 1's hysteresis zone. The cursor is over window 2.
+    fn cascaded() -> WindowSet {
+        let mut set = set_with(&[(1, 2), (2, 1)]);
+        place(&mut set, 1, (0, 0));
+        place(&mut set, 2, (32, 32));
+        enter(&mut set, 2);
+        set
+    }
+
+    #[test]
+    fn a_bar_inside_the_sources_hysteresis_zone_is_a_target() {
+        let mut set = cascaded();
+        let tab = first_tab(&mut set, 1);
+        drag_off(&mut set, 1, (100, 50));
+        assert_eq!(phase(&mut set, 1), Some(DragPhase::OffBar));
+        assert_eq!(marker(&mut set, 2), Some(0));
+        release(&mut set, 1);
+        assert!(!settle(&mut set));
+        assert_eq!(set.window_mut(win(2)).unwrap().app().index_of(tab), Some(0));
+        assert_eq!((tab_count(&mut set, 1), tab_count(&mut set, 2)), (1, 2));
+    }
+
+    #[test]
+    fn leaving_the_other_window_restores_the_geometry_rule() {
+        let mut set = cascaded();
+        drag_off(&mut set, 1, (100, 50));
+        assert_eq!(phase(&mut set, 1), Some(DragPhase::OffBar));
+        leave(&mut set, 2);
+        drag_to(&mut set, 1, (100, 40));
+        assert_eq!(phase(&mut set, 1), Some(DragPhase::InBar));
+    }
+
+    #[test]
+    fn a_closed_window_no_longer_holds_a_drag_off_the_bar() {
+        let mut set = cascaded();
+        drag_off(&mut set, 1, (100, 50));
+        assert_eq!(phase(&mut set, 1), Some(DragPhase::OffBar));
+        set.window_mut(win(2))
+            .unwrap()
+            .request(WindowRequest::CloseWindow);
+        assert!(!settle(&mut set));
+        drag_to(&mut set, 1, (100, 40));
+        assert_eq!(phase(&mut set, 1), Some(DragPhase::InBar));
     }
 
     #[test]
