@@ -326,8 +326,10 @@ pub struct WindowApp {
     /// the drag was armed. `None` when the window has no position (then the
     /// drag can only reorder).
     drag_origin: Option<(i32, i32)>,
-    /// Set when `Esc` cancels a drag while the button is still held: the
-    /// left release that follows is swallowed instead of routed as a click.
+    /// Set when a started drag is torn down by anything but its own release
+    /// (`Esc`, a changed tab list, a modal, focus loss) while the button is
+    /// still held: the left release that follows is swallowed instead of
+    /// routed as a click. The next left press clears it.
     swallow_next_left_release: bool,
     /// A release now would take the dragged tab out of this bar. Set by
     /// `WindowSet`; drawn by the renderer.
@@ -823,10 +825,13 @@ impl WindowApp {
     /// Rule (spec §4.4): **any** click (LMB/MMB/RMB, anywhere) closes the
     /// overlay on `Pressed` and is consumed. The trailing `Released` of that
     /// gesture sees `about_open == false` (we cleared it on `Pressed`) and
-    /// falls through to the normal mouse handlers. That's safe because a
-    /// `Released` without a preceding `Pressed` is a no-op for selection
-    /// (no drag_anchor was set) and the tab-bar / context-menu branches
-    /// gate on having seen a matching `Pressed` first.
+    /// falls through to the normal mouse handlers. A `Released` without a
+    /// preceding `Pressed` is a no-op for selection (no drag_anchor was
+    /// set), but the tab-bar and context-menu branches do NOT gate on a
+    /// matching `Pressed`: a left release in the bar switches, closes or
+    /// opens a tab (`tab_bar_left_release`), and a right release anywhere
+    /// opens a context menu. So the click that closes About still acts on
+    /// its release.
     fn try_consume_about_mouse(
         &mut self,
         _button: winit::event::MouseButton,
@@ -1627,8 +1632,9 @@ impl WindowApp {
     /// #9: the drag's share of a mouse button event, run before any other
     /// routing. Returns true when the event is consumed.
     ///
-    /// - The left release that follows an `Esc` cancel is swallowed; a left
-    ///   press clears that latch and carries on.
+    /// - The left release that follows a started drag's teardown (`Esc`, a
+    ///   changed tab list, a modal, focus loss) is swallowed; a left press
+    ///   clears that latch and carries on.
     /// - A started drag owns the mouse: only the ending left release does
     ///   anything (a release off the bar records `TabDropped`); every other
     ///   button event is swallowed, since it would route to the grid or menu
@@ -1657,6 +1663,8 @@ impl WindowApp {
                     self.request(WindowRequest::TabDropped(drag.tab()));
                 }
                 self.abandon_tab_drag();
+                // This is the release that ends the drag: nothing to swallow.
+                self.swallow_next_left_release = false;
             }
             return true;
         }
@@ -1667,14 +1675,14 @@ impl WindowApp {
     }
 
     /// #9: `Esc` with a started drag cancels it. The tab stays in the slot it
-    /// has, and the left release that follows is swallowed. Returns true when
-    /// consumed (never sent to the shell).
+    /// has, and the left release that follows is swallowed (set by
+    /// `abandon_tab_drag`). Returns true when consumed (never sent to the
+    /// shell).
     fn cancel_tab_drag_on_escape(&mut self) -> bool {
         if !self.tab_drag.is_some_and(|drag| drag.started()) {
             return false;
         }
         self.abandon_tab_drag();
-        self.swallow_next_left_release = true;
         true
     }
 
@@ -2060,10 +2068,12 @@ impl WindowApp {
 
     /// #9: tear down an in-progress tab drag, restoring the Grabbing cursor
     /// if the drag had started, and clear the leaving flag. Every teardown
-    /// path routes through here — modal opens, invalidation, `Esc`, and the
-    /// end-of-drag release — so the cursor can never be stranded. Returns
-    /// true when a STARTED drag was torn down (the invalidation path uses
-    /// this to consume the event).
+    /// path routes through here — modal opens, invalidation, `Esc`, focus
+    /// loss and the end-of-drag release — so the cursor can never be
+    /// stranded. A started drag also arms `swallow_next_left_release`, so
+    /// the release still to come is not routed as a click; the end-of-drag
+    /// release clears it again. Returns true when a STARTED drag was torn
+    /// down (the invalidation path uses this to consume the event).
     pub(crate) fn abandon_tab_drag(&mut self) -> bool {
         self.drag_leaving = false;
         self.drag_origin = None;
@@ -2071,6 +2081,7 @@ impl WindowApp {
             return false;
         };
         if drag.started() {
+            self.swallow_next_left_release = true;
             if let Some(window) = self.window.as_ref() {
                 window.set_cursor(winit::window::CursorIcon::Default);
                 window.request_redraw();
@@ -4135,6 +4146,23 @@ mod tests {
         w.move_cursor_for_test((41, 200));
         assert!(w.drag_report().is_none());
         w.release_left_for_test();
+        assert!(w.take_requests().is_empty());
+    }
+
+    #[test]
+    fn a_release_after_an_invalidated_drag_is_not_a_click() {
+        let mut w = drag_window(3);
+        w.app_mut().set_active(1);
+        w.press_tab_for_test(0);
+        w.move_cursor_for_test((40, -200));
+        w.app_mut().close_tab(2);
+        w.move_cursor_for_test((41, -200));
+        let (active, tabs) = (w.app().active(), w.app().tabs().len());
+        // Above the window `cursor_pos` is row 0, over tab 0: a routed click
+        // would make it active.
+        w.release_left_for_test();
+        assert_eq!(w.app().active(), active);
+        assert_eq!(w.app().tabs().len(), tabs);
         assert!(w.take_requests().is_empty());
     }
 
