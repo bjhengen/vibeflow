@@ -1220,6 +1220,11 @@ impl WindowApp {
         self.drop_marker
     }
 
+    #[cfg(test)]
+    pub(crate) fn over_other_window(&self) -> bool {
+        self.over_other_window
+    }
+
     /// Put the cursor at window position `pos`, as `CursorMoved` does.
     #[cfg(test)]
     fn set_cursor_for_test(&mut self, pos: (i32, i32)) {

@@ -58,9 +58,11 @@ pub struct WindowSet {
     clipboard_reader: Option<ClipboardReader>,
     /// Taken when the config watcher starts.
     watcher_proxy: Option<EventLoopProxy<AppUserEvent>>,
-    /// Windows the cursor is inside, oldest entry first, from their
-    /// `CursorEntered` and `CursorLeft` events.
-    hovered: Vec<WindowId>,
+    /// The window the cursor is inside, from its `CursorEntered` and
+    /// `CursorLeft` events. The pointer is in one window at a time, so an
+    /// enter replaces whatever was there and a missed leave heals at the next
+    /// enter.
+    hovered: Option<WindowId>,
     /// A tab drag that has started in some window, as the top layer sees it.
     drag: Option<CrossDrag>,
 }
@@ -89,7 +91,7 @@ impl WindowSet {
             config_errors,
             clipboard_reader,
             watcher_proxy: Some(proxy),
-            hovered: Vec::new(),
+            hovered: None,
             drag: None,
         }
     }
@@ -106,7 +108,7 @@ impl WindowSet {
             config_errors: Vec::new(),
             clipboard_reader: None,
             watcher_proxy: None,
-            hovered: Vec::new(),
+            hovered: None,
             drag: None,
         }
     }
@@ -158,22 +160,14 @@ impl WindowSet {
     /// Tracked at all times, not only during a drag. When it changes, every
     /// window learns whether the cursor is over another one.
     fn note_cursor_presence(&mut self, id: WindowId, event: &WindowEvent) {
-        let changed = match event {
-            WindowEvent::CursorEntered { .. } => {
-                // Once per window, latest entry last.
-                let already_last = self.hovered.last() == Some(&id);
-                self.hovered.retain(|hovered| *hovered != id);
-                self.hovered.push(id);
-                !already_last
-            }
-            WindowEvent::CursorLeft { .. } => {
-                let before = self.hovered.len();
-                self.hovered.retain(|hovered| *hovered != id);
-                self.hovered.len() != before
-            }
-            _ => false,
-        };
-        if changed {
+        let before = self.hovered;
+        match event {
+            WindowEvent::CursorEntered { .. } => self.hovered = Some(id),
+            // A leave for any window but the hovered one changes nothing.
+            WindowEvent::CursorLeft { .. } if self.hovered == Some(id) => self.hovered = None,
+            _ => {}
+        }
+        if self.hovered != before {
             self.refresh_over_other_window();
         }
     }
@@ -192,10 +186,10 @@ impl WindowSet {
     }
 
     /// The one place that answers "which other window is the cursor over":
-    /// the most recently entered window other than `source` that is still
-    /// open and not about to close.
+    /// the hovered window, when it is not `source`, is still open and is not
+    /// about to close.
     fn window_under_cursor(&self, source: WindowId) -> Option<WindowId> {
-        self.hovered.iter().rev().copied().find(|id| {
+        self.hovered.filter(|id| {
             *id != source && self.position_of(*id).is_some() && !self.closing.contains(id)
         })
     }
@@ -300,9 +294,8 @@ impl WindowSet {
     /// is gone loses only the target.
     fn forget_closed_windows(&mut self) {
         let open: Vec<WindowId> = self.windows.iter().map(|(id, _)| *id).collect();
-        let hovered_before = self.hovered.len();
-        self.hovered.retain(|id| open.contains(id));
-        if self.hovered.len() != hovered_before {
+        if self.hovered.is_some_and(|id| !open.contains(&id)) {
+            self.hovered = None;
             self.refresh_over_other_window();
         }
         let Some(drag) = self.drag else {
@@ -1162,6 +1155,42 @@ mod tests {
         );
         leave(&mut set, 2);
         assert_eq!(set.window_under_cursor(win(1)), None);
+    }
+
+    #[test]
+    fn entering_a_window_replaces_the_hovered_one() {
+        let mut set = set_with(&[(1, 1), (2, 1)]);
+        enter(&mut set, 2);
+        assert!(set.window_mut(win(1)).unwrap().over_other_window());
+        enter(&mut set, 1); // no leave from window 2 ever arrives
+        assert_eq!(set.window_under_cursor(win(1)), None);
+        assert!(!set.window_mut(win(1)).unwrap().over_other_window());
+    }
+
+    #[test]
+    fn a_stale_hover_does_not_turn_a_click_into_a_detach() {
+        let mut set = two_placed(2, 1);
+        enter(&mut set, 2); // and never its leave
+        enter(&mut set, 1);
+        // `press_tab_for_test` presses the centre of tab 0's body; one pixel
+        // to the right of it.
+        let body = crate::render::tabs::TabBarLayout::compute(800, 20, 2).tabs[0].body;
+        let centre = ((body.x + body.w / 2) as i32, (body.y + body.h / 2) as i32);
+        drag_off(&mut set, 1, (centre.0 + 1, centre.1));
+        assert!(set.window_mut(win(1)).unwrap().drag_report().is_none());
+        assert!(set.drag.is_none(), "the drag never started");
+        release(&mut set, 1);
+        assert!(set.carry_out_requests().is_empty(), "no PendingMove");
+        assert!(!settle(&mut set));
+        assert_eq!((tab_count(&mut set, 1), tab_count(&mut set, 2)), (2, 1));
+    }
+
+    #[test]
+    fn a_leave_from_another_window_does_not_clear_the_hover() {
+        let mut set = set_with(&[(1, 1), (2, 1)]);
+        enter(&mut set, 2);
+        leave(&mut set, 1);
+        assert_eq!(set.window_under_cursor(win(1)), Some(win(2)));
     }
 
     #[test]
