@@ -423,16 +423,90 @@ mod tests {
     fn tab_bg_dragged_beats_active_beats_inactive() {
         // #9: the grabbed tab must read as "lifted" even while it is also
         // the active tab; all three states must be pairwise distinct.
-        assert_ne!(tab_bg(false, true), tab_bg(true, false));
-        assert_ne!(tab_bg(true, false), tab_bg(false, false));
-        assert_ne!(tab_bg(false, true), tab_bg(false, false));
-        assert_eq!(tab_bg(true, true), tab_bg(false, true), "dragged wins");
+        assert_ne!(tab_bg(false, true, false), tab_bg(true, false, false));
+        assert_ne!(tab_bg(true, false, false), tab_bg(false, false, false));
+        assert_ne!(tab_bg(false, true, false), tab_bg(false, false, false));
+        assert_eq!(
+            tab_bg(true, true, false),
+            tab_bg(false, true, false),
+            "dragged wins"
+        );
+    }
+
+    #[test]
+    fn a_leaving_tab_is_darker_than_a_dragged_one_by_a_vnc_visible_step() {
+        let dragged = tab_bg(true, true, false);
+        let leaving = tab_bg(true, true, true);
+        for c in 0..3 {
+            assert!(
+                dragged[c] - leaving[c] >= 0x20 as f32 / 255.0,
+                "channel {c}"
+            );
+        }
+        assert_eq!(
+            tab_bg(true, false, true),
+            tab_bg(true, false, false),
+            "leaving needs dragged"
+        );
+    }
+
+    #[test]
+    fn the_marker_sits_on_the_gap_and_stays_inside_the_bar() {
+        let l = TabBarLayout::compute(800, 20, 3);
+        let w = l.tabs[0].body.w;
+        assert_eq!(drop_marker_rect(&l, 0).x, 0);
+        assert_eq!(drop_marker_rect(&l, 1).x, w - DROP_MARKER_WIDTH_PX / 2);
+        assert_eq!(drop_marker_rect(&l, 3).x, 3 * w - DROP_MARKER_WIDTH_PX / 2);
+        let r = drop_marker_rect(&l, 1);
+        assert_eq!((r.y, r.w, r.h), (0, DROP_MARKER_WIDTH_PX, l.bar_height_px));
+        assert_eq!(drop_marker_rect(&TabBarLayout::compute(800, 20, 0), 0).x, 0);
+        // Ten min-width tabs overflow a 100 px bar: the end gap is clamped.
+        let narrow = TabBarLayout::compute(100, 20, 10);
+        assert_eq!(drop_marker_rect(&narrow, 10).x, 96);
+    }
+
+    #[test]
+    fn a_leaving_tab_has_dim_text_on_the_leaving_background() {
+        let (fg, bg) = tab_glyph_colors(true, true, true);
+        assert_eq!(fg, FG_INACTIVE);
+        assert_eq!(bg, tab_bg(true, true, true));
+        assert_eq!(tab_glyph_colors(true, false, false), (FG_ACTIVE, BG_ACTIVE));
+        assert_eq!(
+            tab_glyph_colors(false, false, false),
+            (FG_INACTIVE, BG_INACTIVE)
+        );
+        assert_eq!(
+            tab_glyph_colors(true, false, true),
+            (FG_ACTIVE, BG_ACTIVE),
+            "leaving needs dragged"
+        );
+    }
+
+    #[test]
+    fn a_dragged_tab_has_its_glyph_cells_on_the_dragged_background() {
+        assert_eq!(
+            tab_glyph_colors(true, true, false).1,
+            tab_bg(true, true, false)
+        );
+        assert_eq!(tab_glyph_colors(false, true, false).1, BG_DRAGGED);
+        assert_eq!(tab_glyph_colors(true, true, false).0, FG_ACTIVE);
+        assert_eq!(tab_glyph_colors(false, true, false).0, FG_INACTIVE);
+    }
+
+    #[test]
+    fn the_marker_instance_is_the_marker_rect_in_the_bright_text_colour() {
+        let l = TabBarLayout::compute(800, 20, 3);
+        let r = drop_marker_rect(&l, 1);
+        assert_eq!(
+            marker_instance(&l, 1),
+            RectInstance::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32, FG_ACTIVE)
+        );
     }
 }
 
 /// Per-instance data for [`TabBarPipeline`]. 32 bytes.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub struct RectInstance {
     /// .xy = pos_px (top-left), .zw = size_px (width, height).
     pub pos_size: [f32; 4],
@@ -696,11 +770,25 @@ const BG_DRAGGED: [f32; 4] = [
     1.0,
 ];
 
+/// Background of a dragged tab whose release would take it out of this bar:
+/// `0x30` per channel darker than `BG_DRAGGED`, so the step is plain over VNC.
+const BG_LEAVING: [f32; 4] = [
+    0x0a as f32 / 255.0,
+    0x0a as f32 / 255.0,
+    0x0e as f32 / 255.0,
+    1.0,
+];
+
+/// Width of the insertion marker.
+pub const DROP_MARKER_WIDTH_PX: u32 = 4;
+
 /// Background for a tab. Pure so the drag/active precedence is testable
-/// without GPU or App scaffolding.
+/// without GPU or App scaffolding. `is_leaving` only matters for a dragged tab.
 #[must_use]
-pub fn tab_bg(is_active: bool, is_dragged: bool) -> [f32; 4] {
-    if is_dragged {
+pub fn tab_bg(is_active: bool, is_dragged: bool, is_leaving: bool) -> [f32; 4] {
+    if is_dragged && is_leaving {
+        BG_LEAVING
+    } else if is_dragged {
         BG_DRAGGED
     } else if is_active {
         BG_ACTIVE
@@ -722,6 +810,61 @@ const FG_INACTIVE: [f32; 4] = [
     0x82 as f32 / 255.0,
     1.0,
 ];
+
+/// Title colour and glyph-cell background for a tab: (foreground, background).
+/// The glyph cells always take the tab's own background (`tab_bg`), so no
+/// lighter or darker boxes show behind the title of a dragged tab. A dragged
+/// tab that is leaving also gets dim text; `is_leaving` only matters for a
+/// dragged tab.
+#[must_use]
+pub fn tab_glyph_colors(
+    is_active: bool,
+    is_dragged: bool,
+    is_leaving: bool,
+) -> ([f32; 4], [f32; 4]) {
+    let fg = if is_active && !(is_dragged && is_leaving) {
+        FG_ACTIVE
+    } else {
+        FG_INACTIVE
+    };
+    (fg, tab_bg(is_active, is_dragged, is_leaving))
+}
+
+/// The insertion marker's rectangle for gap `at` (0..=tab count), centred on
+/// the gap and kept inside the bar.
+#[must_use]
+pub fn drop_marker_rect(layout: &TabBarLayout, at: usize) -> Rect {
+    let edge = match layout.tabs.get(at) {
+        Some(tab) => tab.body.x,
+        None => layout.tabs.last().map_or(0, |t| t.body.x + t.body.w),
+    };
+    let bar_width = layout.new_tab_button.x + layout.new_tab_button.w;
+    let max_x = bar_width.saturating_sub(DROP_MARKER_WIDTH_PX);
+    Rect {
+        x: edge.saturating_sub(DROP_MARKER_WIDTH_PX / 2).min(max_x),
+        y: 0,
+        w: DROP_MARKER_WIDTH_PX,
+        h: layout.bar_height_px,
+    }
+}
+
+/// The marker as a drawable rectangle, in the bright text colour.
+#[must_use]
+pub fn marker_instance(layout: &TabBarLayout, at: usize) -> RectInstance {
+    let r = drop_marker_rect(layout, at);
+    RectInstance::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32, FG_ACTIVE)
+}
+
+/// What the tab bar draws for a tab drag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabDragVisual {
+    /// Slot of the tab being dragged in this window.
+    pub dragged: Option<usize>,
+    /// A release now would take it out of this bar.
+    pub leaving: bool,
+    /// Gap (0..=tab count) where a tab from another window would land.
+    pub marker: Option<usize>,
+}
 
 /// Glue between `App` state, `TabBarLayout`, and the wgpu pipelines.
 /// Stateless except for the pulse-time epoch.
@@ -752,7 +895,7 @@ impl TabBarRenderer {
         cursor_blink: &crate::render::cursor::CursorBlink,
         now: Instant,
         pulse_enabled: bool,
-        drag_idx: Option<usize>,
+        drag: TabDragVisual,
     ) -> Vec<RectInstance> {
         let mut rects = Vec::new();
         let bar_height = layout.bar_height_px as f32;
@@ -765,7 +908,8 @@ impl TabBarRenderer {
         // Tab backgrounds first (so stripes draw on top).
         for tab in &layout.tabs {
             let is_active = tab.idx == active_idx && tab.idx < app.tabs().len();
-            let bg = tab_bg(is_active, drag_idx == Some(tab.idx));
+            let is_dragged = drag.dragged == Some(tab.idx);
+            let bg = tab_bg(is_active, is_dragged, is_dragged && drag.leaving);
             rects.push(RectInstance::new(
                 tab.body.x as f32,
                 tab.body.y as f32,
@@ -870,6 +1014,11 @@ impl TabBarRenderer {
             [0.0, 0.0, 0.0, 0.3],
         ));
 
+        // Insertion marker last, so it draws on top of everything else.
+        if let Some(at) = drag.marker {
+            rects.push(marker_instance(layout, at));
+        }
+
         rects
     }
 
@@ -884,6 +1033,7 @@ impl TabBarRenderer {
         text_engine: &mut crate::render::text_engine::TextEngine,
         palette: &[[f32; 4]; 4],
         rename_state: Option<&RenameInputState>,
+        visual: TabDragVisual,
     ) -> Vec<crate::render::quad::QuadInstance> {
         let mut glyphs = Vec::new();
         let active_idx = app.active();
@@ -893,8 +1043,8 @@ impl TabBarRenderer {
 
         for tab in &layout.tabs {
             let is_active = tab.idx == active_idx && tab.idx < app.tabs().len();
-            let fg = if is_active { FG_ACTIVE } else { FG_INACTIVE };
-            let bg = if is_active { BG_ACTIVE } else { BG_INACTIVE };
+            let is_dragged = visual.dragged == Some(tab.idx);
+            let (fg, bg) = tab_glyph_colors(is_active, is_dragged, visual.leaving);
 
             let session = match app.tabs().get(tab.idx) {
                 Some(s) => s,

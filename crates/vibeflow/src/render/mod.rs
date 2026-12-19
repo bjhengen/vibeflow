@@ -297,7 +297,7 @@ impl Renderer {
         app: &crate::app::App,
         error_banner: &crate::config::error_banner::ErrorBannerState,
         rename_state: Option<&crate::render::tabs::RenameInputState>,
-        drag_tab_idx: Option<usize>,
+        drag: crate::render::tabs::TabDragVisual,
         context_menu: Option<&crate::render::context_menu::ContextMenuState>,
         about_open: bool,
         confirm_close: Option<&crate::render::confirm_close::ConfirmCloseState>,
@@ -364,7 +364,7 @@ impl Renderer {
             &self.cursor,
             now,
             self.indicator_pulse,
-            drag_tab_idx,
+            drag,
         );
         let selection_rects = if let Some(active) = app.tabs().get(app.active()) {
             if active.selection.current().is_some() {
@@ -390,6 +390,7 @@ impl Renderer {
             &mut self.text_engine,
             &self.indicator_colors,
             rename_state,
+            drag,
         );
 
         // Stage 9 config-error banner. Left-aligned at x=8, dark-red bg.

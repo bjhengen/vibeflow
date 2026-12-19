@@ -11,6 +11,7 @@ pub mod keymap;
 pub mod logging;
 pub mod render;
 pub mod session;
+pub mod tab_drag;
 pub mod theme;
 pub mod window;
 pub mod window_set;
