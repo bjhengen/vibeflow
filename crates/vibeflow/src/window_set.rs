@@ -158,19 +158,22 @@ impl WindowSet {
     /// Tracked at all times, not only during a drag. When it changes, every
     /// window learns whether the cursor is over another one.
     fn note_cursor_presence(&mut self, id: WindowId, event: &WindowEvent) {
-        let before = self.hovered.clone();
-        match event {
+        let changed = match event {
             WindowEvent::CursorEntered { .. } => {
                 // Once per window, latest entry last.
+                let already_last = self.hovered.last() == Some(&id);
                 self.hovered.retain(|hovered| *hovered != id);
                 self.hovered.push(id);
+                !already_last
             }
             WindowEvent::CursorLeft { .. } => {
+                let before = self.hovered.len();
                 self.hovered.retain(|hovered| *hovered != id);
+                self.hovered.len() != before
             }
-            _ => return,
-        }
-        if self.hovered != before {
+            _ => false,
+        };
+        if changed {
             self.refresh_over_other_window();
         }
     }
