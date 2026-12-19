@@ -433,6 +433,6 @@ RUST_LOG=vibeflow=info ./target/debug/vibeflow
 - [ ] `Esc` mid-drag: cancelled, cursor restored.
 - [ ] Dim and marker are clearly visible over VNC; no flicker while dragging.
 - [ ] The stage 1 list above still passes.
-- [ ] Move a tab to a new window from the menu and leave the new window where it opens (it is in front). Drag a tab from the visible strip of the first window's bar straight onto the new window's bar: the marker appears and the tab joins.
+- [ ] Put two windows side by side with their edges touching. Drag a tab from the left window straight across onto the first tab of the right window's bar: the marker appears as soon as the pointer is on that bar, and the tab joins. Then drag a tab across and back onto its own bar without letting go, and release: it only reorders.
 
 Note for the walk: a tab held just below the bar (less than one bar height under it) is still "in the bar" and only reorders. Pull further to take it off. Over another vibeflow window it is off the bar at once.
