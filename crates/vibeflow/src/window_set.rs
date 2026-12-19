@@ -193,6 +193,9 @@ impl WindowSet {
                     WindowRequest::MoveTabToNewWindow(tab) => {
                         new_window_moves.push((tab, *id));
                     }
+                    WindowRequest::TabDropped(_) => {
+                        // Carried out in the next task.
+                    }
                 }
             }
         }

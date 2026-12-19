@@ -723,6 +723,17 @@ const FG_INACTIVE: [f32; 4] = [
     1.0,
 ];
 
+/// What the tab bar draws for a tab drag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabDragVisual {
+    /// Slot of the tab being dragged in this window.
+    pub dragged: Option<usize>,
+    /// A release now would take it out of this bar.
+    pub leaving: bool,
+    /// Gap (0..=tab count) where a tab from another window would land.
+    pub marker: Option<usize>,
+}
+
 /// Glue between `App` state, `TabBarLayout`, and the wgpu pipelines.
 /// Stateless except for the pulse-time epoch.
 pub struct TabBarRenderer {
@@ -752,7 +763,7 @@ impl TabBarRenderer {
         cursor_blink: &crate::render::cursor::CursorBlink,
         now: Instant,
         pulse_enabled: bool,
-        drag_idx: Option<usize>,
+        drag: TabDragVisual,
     ) -> Vec<RectInstance> {
         let mut rects = Vec::new();
         let bar_height = layout.bar_height_px as f32;
@@ -765,7 +776,7 @@ impl TabBarRenderer {
         // Tab backgrounds first (so stripes draw on top).
         for tab in &layout.tabs {
             let is_active = tab.idx == active_idx && tab.idx < app.tabs().len();
-            let bg = tab_bg(is_active, drag_idx == Some(tab.idx));
+            let bg = tab_bg(is_active, drag.dragged == Some(tab.idx));
             rects.push(RectInstance::new(
                 tab.body.x as f32,
                 tab.body.y as f32,
@@ -884,6 +895,7 @@ impl TabBarRenderer {
         text_engine: &mut crate::render::text_engine::TextEngine,
         palette: &[[f32; 4]; 4],
         rename_state: Option<&RenameInputState>,
+        _visual: TabDragVisual,
     ) -> Vec<crate::render::quad::QuadInstance> {
         let mut glyphs = Vec::new();
         let active_idx = app.active();
