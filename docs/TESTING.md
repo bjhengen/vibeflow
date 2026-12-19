@@ -422,3 +422,16 @@ RUST_LOG=vibeflow=info ./target/debug/vibeflow
 - [ ] `Ctrl+Shift+I` opens About with the version; the menu shows the hint.
 - [ ] Regression in one window: reorder by drag, rename, close a busy tab.
 - [ ] Note memory (RSS) with one window and with two, and whether typing in one window is slower while the other is repainting. These are the numbers that decide whether windows should share one GPU device instead of each creating its own.
+
+## Dragging a tab between windows, stage 2 (#27)
+
+- [ ] Pull a tab down off the bar: it dims. Bring it back: it un-dims and reorders as before. Release in the bar: nothing detached.
+- [ ] Pull it off and release over the desktop: a new window opens with the tab under the cursor. Same `echo $$`, scrollback intact.
+- [ ] Drag the single tab of that window onto the first window's bar: the marker follows the cursor between gaps. Release: it joins at the marker, and the emptied window closes.
+- [ ] Cover part of a bar with another program's window and drop on the covered part: it is not treated as a target.
+- [ ] Drag a one-tab window's tab to the desktop and release: nothing happens.
+- [ ] `Esc` mid-drag: cancelled, cursor restored.
+- [ ] Dim and marker are clearly visible over VNC; no flicker while dragging.
+- [ ] The stage 1 list above still passes.
+
+Note for the walk: a tab held just below the bar (less than one bar height under it) is still "in the bar" and only reorders. Pull further to take it off.
