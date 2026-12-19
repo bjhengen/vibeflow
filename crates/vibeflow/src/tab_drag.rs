@@ -9,6 +9,10 @@ use winit::window::WindowId;
 /// Measured between the rounded cursor x at the press and now.
 pub const TAB_DRAG_THRESHOLD_PX: i32 = 4;
 
+/// How far, in physical pixels, a window opened by a drop puts the cursor
+/// into its first tab from the tab's left edge.
+const DROP_GRAB_OFFSET_X_PX: i32 = 40;
+
 /// Where a drag is: not yet started, moving along the bar, or pulled off it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragPhase {
@@ -240,7 +244,7 @@ pub fn dropped_window_position(
     bar_h: i32,
 ) -> PhysicalPosition<i32> {
     PhysicalPosition::new(
-        cursor.0 - frame_offset.0 - 40,
+        cursor.0 - frame_offset.0 - DROP_GRAB_OFFSET_X_PX,
         cursor.1 - frame_offset.1 - bar_h / 2,
     )
 }
@@ -309,6 +313,25 @@ mod tests {
             d.on_cursor((x, 10), G, 1, None, false);
             assert_eq!(d.phase(), DragPhase::OffBar, "x = {x}");
         }
+    }
+    #[test]
+    fn the_off_bar_thresholds_are_exact() {
+        // Whole pixels past each edge: more than one bar height (30) above
+        // the bar, below its bottom row, or past the left or right edge.
+        let phase_at = |pos: (i32, i32)| {
+            let mut d = TabDrag::new(tab(1), 100, 3, true);
+            d.on_cursor(pos, G, 1, None, false);
+            d.phase()
+        };
+        assert_eq!(phase_at((100, -30)), DragPhase::Armed);
+        assert_eq!(phase_at((100, -31)), DragPhase::OffBar);
+        assert_eq!(phase_at((100, 59)), DragPhase::Armed);
+        assert_eq!(phase_at((100, 60)), DragPhase::OffBar);
+        // Sideways the 4 px rule starts the drag in the bar first.
+        assert_ne!(phase_at((-30, 10)), DragPhase::OffBar);
+        assert_eq!(phase_at((-31, 10)), DragPhase::OffBar);
+        assert_ne!(phase_at((829, 10)), DragPhase::OffBar);
+        assert_eq!(phase_at((830, 10)), DragPhase::OffBar);
     }
     #[test]
     fn off_the_bar_freezes_the_order_until_back_in_the_band() {

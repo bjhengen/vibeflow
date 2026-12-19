@@ -429,18 +429,19 @@ impl WindowSet {
 
     /// Carry out the release of a tab dragged off the bar of window `from`:
     /// join the bar it was dropped on, ask for a window under the cursor, or
-    /// do nothing. The drag ends in every case.
+    /// do nothing. A request that does not name the live drag's tab and
+    /// source is ignored and leaves that drag alone; otherwise the drag ends
+    /// in every case.
     fn carry_out_drop(
         &mut self,
         tab: TabId,
         from: WindowId,
         open_windows: usize,
     ) -> Option<PendingMove> {
-        let drag = self
+        let Some(drag) = self
             .drag
-            .filter(|drag| drag.tab == tab && drag.source == from);
-        self.clear_drag();
-        let Some(drag) = drag else {
+            .filter(|drag| drag.tab == tab && drag.source == from)
+        else {
             tracing::debug!(
                 ?tab,
                 ?from,
@@ -448,6 +449,7 @@ impl WindowSet {
             );
             return None;
         };
+        self.clear_drag();
         match tab_drag::drop_outcome(drag.phase, drag.target, drag.source_tabs) {
             DropOutcome::Join { window, index } => {
                 // A tab moved into a window that is about to close would end with it.
@@ -460,8 +462,11 @@ impl WindowSet {
                     );
                     return None;
                 }
+                // `transfer_at` logs the move itself at info.
                 if self.transfer_at(tab, from, window, Some(index)) {
-                    tracing::info!(?tab, ?from, to = ?window, index, "dropped a tab on another window's bar");
+                    tracing::debug!(?tab, ?from, to = ?window, index, "dropped a tab on another window's bar");
+                } else {
+                    tracing::debug!(?tab, ?from, to = ?window, "a dropped tab could not move; it stays");
                 }
                 None
             }
@@ -472,8 +477,8 @@ impl WindowSet {
                     return None;
                 }
                 let position = match (drag.screen, source.frame_offset()) {
-                    (Some(screen), Some(frame_offset)) => source.bar_band_on_screen().map(|band| {
-                        tab_drag::dropped_window_position(screen, frame_offset, band.h)
+                    (Some(screen), Some(frame_offset)) => source.bar_height().map(|bar_h| {
+                        tab_drag::dropped_window_position(screen, frame_offset, bar_h)
                     }),
                     _ => None,
                 };
@@ -1410,6 +1415,23 @@ mod tests {
         assert!(!settle(&mut set));
         drag_to(&mut set, 1, (100, 40));
         assert_eq!(phase(&mut set, 1), Some(DragPhase::InBar));
+    }
+
+    #[test]
+    fn a_drop_request_for_another_tab_leaves_the_live_drag() {
+        let mut set = two_placed(2, 2);
+        let other = set.window_mut(win(1)).unwrap().app().tabs()[1].id();
+        enter(&mut set, 2);
+        drag_off(&mut set, 1, (1200, 10));
+        assert_eq!(marker(&mut set, 2), Some(1));
+        set.window_mut(win(1))
+            .unwrap()
+            .request(WindowRequest::TabDropped(other));
+        assert!(set.carry_out_requests().is_empty());
+        assert!(set.drag.is_some());
+        assert_eq!(marker(&mut set, 2), Some(1));
+        assert!(leaving(&mut set, 1));
+        assert_eq!((tab_count(&mut set, 1), tab_count(&mut set, 2)), (2, 2));
     }
 
     #[test]

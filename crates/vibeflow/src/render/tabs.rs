@@ -460,15 +460,37 @@ mod tests {
         let r = drop_marker_rect(&l, 1);
         assert_eq!((r.y, r.w, r.h), (0, DROP_MARKER_WIDTH_PX, l.bar_height_px));
         assert_eq!(drop_marker_rect(&TabBarLayout::compute(800, 20, 0), 0).x, 0);
+        // Ten min-width tabs overflow a 100 px bar: the end gap is clamped.
+        let narrow = TabBarLayout::compute(100, 20, 10);
+        assert_eq!(drop_marker_rect(&narrow, 10).x, 96);
     }
 
     #[test]
     fn a_leaving_tab_has_dim_text_on_the_leaving_background() {
-        let (fg, bg) = tab_glyph_colors(true, true);
+        let (fg, bg) = tab_glyph_colors(true, true, true);
         assert_eq!(fg, FG_INACTIVE);
         assert_eq!(bg, tab_bg(true, true, true));
-        assert_eq!(tab_glyph_colors(true, false), (FG_ACTIVE, BG_ACTIVE));
-        assert_eq!(tab_glyph_colors(false, false), (FG_INACTIVE, BG_INACTIVE));
+        assert_eq!(tab_glyph_colors(true, false, false), (FG_ACTIVE, BG_ACTIVE));
+        assert_eq!(
+            tab_glyph_colors(false, false, false),
+            (FG_INACTIVE, BG_INACTIVE)
+        );
+        assert_eq!(
+            tab_glyph_colors(true, false, true),
+            (FG_ACTIVE, BG_ACTIVE),
+            "leaving needs dragged"
+        );
+    }
+
+    #[test]
+    fn a_dragged_tab_has_its_glyph_cells_on_the_dragged_background() {
+        assert_eq!(
+            tab_glyph_colors(true, true, false).1,
+            tab_bg(true, true, false)
+        );
+        assert_eq!(tab_glyph_colors(false, true, false).1, BG_DRAGGED);
+        assert_eq!(tab_glyph_colors(true, true, false).0, FG_ACTIVE);
+        assert_eq!(tab_glyph_colors(false, true, false).0, FG_INACTIVE);
     }
 
     #[test]
@@ -790,17 +812,22 @@ const FG_INACTIVE: [f32; 4] = [
 ];
 
 /// Title colour and glyph-cell background for a tab: (foreground, background).
-/// A dragged tab that is leaving gets dim text on the leaving background, so no
-/// lighter boxes show behind its title.
+/// The glyph cells always take the tab's own background (`tab_bg`), so no
+/// lighter or darker boxes show behind the title of a dragged tab. A dragged
+/// tab that is leaving also gets dim text; `is_leaving` only matters for a
+/// dragged tab.
 #[must_use]
-pub fn tab_glyph_colors(is_active: bool, is_leaving_dragged: bool) -> ([f32; 4], [f32; 4]) {
-    if is_leaving_dragged {
-        (FG_INACTIVE, BG_LEAVING)
-    } else if is_active {
-        (FG_ACTIVE, BG_ACTIVE)
+pub fn tab_glyph_colors(
+    is_active: bool,
+    is_dragged: bool,
+    is_leaving: bool,
+) -> ([f32; 4], [f32; 4]) {
+    let fg = if is_active && !(is_dragged && is_leaving) {
+        FG_ACTIVE
     } else {
-        (FG_INACTIVE, BG_INACTIVE)
-    }
+        FG_INACTIVE
+    };
+    (fg, tab_bg(is_active, is_dragged, is_leaving))
 }
 
 /// The insertion marker's rectangle for gap `at` (0..=tab count), centred on
@@ -1016,8 +1043,8 @@ impl TabBarRenderer {
 
         for tab in &layout.tabs {
             let is_active = tab.idx == active_idx && tab.idx < app.tabs().len();
-            let is_leaving_dragged = visual.leaving && visual.dragged == Some(tab.idx);
-            let (fg, bg) = tab_glyph_colors(is_active, is_leaving_dragged);
+            let is_dragged = visual.dragged == Some(tab.idx);
+            let (fg, bg) = tab_glyph_colors(is_active, is_dragged, visual.leaving);
 
             let session = match app.tabs().get(tab.idx) {
                 Some(s) => s,

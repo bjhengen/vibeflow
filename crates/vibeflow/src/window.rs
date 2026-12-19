@@ -1446,9 +1446,13 @@ impl WindowApp {
     }
 
     /// What `WindowSet` needs to know about this window's drag. `None` unless
-    /// a drag has started.
+    /// a drag has started, and `None` once the tab list changed under it
+    /// (the next cursor move or release abandons it).
     pub(crate) fn drag_report(&self) -> Option<DragReport> {
         let drag = self.tab_drag.filter(TabDrag::started)?;
+        if drag.invalidated_by(self.app.index_of(drag.tab()), self.app.tabs().len()) {
+            return None;
+        }
         let screen = match (self.drag_origin, self.cursor_signed) {
             (Some((ox, oy)), Some((cx, cy))) => {
                 Some((ox.saturating_add(cx), oy.saturating_add(cy)))
@@ -1461,6 +1465,13 @@ impl WindowApp {
             screen,
             source_tabs: self.app.tabs().len(),
         })
+    }
+
+    /// The tab bar's height in physical pixels, from the size metrics alone
+    /// (no round trip to the X server). `None` until the renderer exists.
+    pub(crate) fn bar_height(&self) -> Option<i32> {
+        let (_, cell_h) = self.bar_metrics()?;
+        Some(crate::render::tabs::tab_bar_height_px(cell_h) as i32)
     }
 
     /// The tab bar's band on screen: the window's full width, the bar's
@@ -2074,7 +2085,7 @@ impl WindowApp {
     /// the release still to come is not routed as a click; the end-of-drag
     /// release clears it again. Returns true when a STARTED drag was torn
     /// down (the invalidation path uses this to consume the event).
-    pub(crate) fn abandon_tab_drag(&mut self) -> bool {
+    fn abandon_tab_drag(&mut self) -> bool {
         self.drag_leaving = false;
         self.drag_origin = None;
         let Some(drag) = self.tab_drag.take() else {
@@ -4242,14 +4253,26 @@ mod tests {
     }
 
     #[test]
-    fn the_setters_repaint_only_on_change() {
+    fn the_setters_store_their_value() {
         let mut w = drag_window(2);
         w.set_drop_marker(Some(1));
         assert_eq!(w.drop_marker(), Some(1));
         w.set_drag_leaving(true);
         assert!(w.drag_leaving());
-        // No OS window here, so "repaint only on change" is checked by review:
-        // both setters return early when the value is unchanged.
+        // Only the stored value is checked: with no OS window a repaint
+        // cannot be seen, so "repaint only on change" is left to review.
+    }
+
+    #[test]
+    fn an_invalidated_drag_has_no_report() {
+        let mut w = drag_window(1);
+        w.press_tab_for_test(0);
+        w.move_cursor_for_test((40, 200));
+        assert!(w.drag_report().is_some());
+        w.app_mut()
+            .new_tab(&["/bin/sh"])
+            .expect("spawn /bin/sh for a test tab");
+        assert!(w.drag_report().is_none());
     }
 
     #[test]
