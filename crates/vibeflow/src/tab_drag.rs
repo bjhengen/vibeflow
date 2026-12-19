@@ -6,7 +6,7 @@ use winit::dpi::PhysicalPosition;
 use winit::window::WindowId;
 
 /// Horizontal travel, in physical pixels, before a press becomes a drag.
-/// Separate from the window's own `u32` constant, which stays in use there.
+/// Measured between the rounded cursor x at the press and now.
 pub const TAB_DRAG_THRESHOLD_PX: i32 = 4;
 
 /// Where a drag is: not yet started, moving along the bar, or pulled off it.

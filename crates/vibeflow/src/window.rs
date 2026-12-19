@@ -255,6 +255,20 @@ pub fn detached_window_position(
     )
 }
 
+/// Test stand-in for what the tab drag reads from the OS window and the
+/// renderer.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct TestGeometry {
+    /// The window's inner top-left corner on screen; `None` for a window
+    /// whose position the platform will not give.
+    origin: Option<(i32, i32)>,
+    /// Surface width in physical pixels.
+    width: u32,
+    /// Cell height in physical pixels.
+    cell_h: u32,
+}
+
 /// One vibeflow window. `WindowSet` (the winit `ApplicationHandler`) owns it
 /// and drives it.
 ///
@@ -323,7 +337,7 @@ pub struct WindowApp {
     drop_marker: Option<usize>,
     /// Test stand-in for the window origin, surface width and cell height.
     #[cfg(test)]
-    test_geometry: Option<((i32, i32), u32, u32)>,
+    test_geometry: Option<TestGeometry>,
     /// Test stand-in for the frame offset (inner minus outer position).
     #[cfg(test)]
     test_frame_offset: Option<(i32, i32)>,
@@ -1164,7 +1178,20 @@ impl WindowApp {
     /// the renderer wherever the tab drag reads them.
     #[cfg(test)]
     pub(crate) fn set_geometry_for_test(&mut self, origin: (i32, i32), width: u32, cell_h: u32) {
-        self.test_geometry = Some((origin, width, cell_h));
+        self.test_geometry = Some(TestGeometry {
+            origin: Some(origin),
+            width,
+            cell_h,
+        });
+    }
+
+    /// Test window with no position, as when the platform will not give one:
+    /// the size set by `set_geometry_for_test` stays.
+    #[cfg(test)]
+    pub(crate) fn clear_origin_for_test(&mut self) {
+        if let Some(geometry) = self.test_geometry.as_mut() {
+            geometry.origin = None;
+        }
     }
 
     /// Test frame offset (inner minus outer); `frame_offset()` returns it.
@@ -1386,8 +1413,8 @@ impl WindowApp {
     /// the renderer exists. Tests supply it with `set_geometry_for_test`.
     fn bar_metrics(&self) -> Option<(u32, u32)> {
         #[cfg(test)]
-        if let Some((_, width, cell_h)) = self.test_geometry {
-            return Some((width, cell_h));
+        if let Some(geometry) = self.test_geometry {
+            return Some((geometry.width, geometry.cell_h));
         }
         let renderer = self.renderer.as_ref()?;
         let (_, cell_h) = renderer.cell_pitch();
@@ -1402,8 +1429,8 @@ impl WindowApp {
     /// supply it with `set_geometry_for_test`.
     fn window_origin(&self) -> Option<(i32, i32)> {
         #[cfg(test)]
-        if let Some((origin, _, _)) = self.test_geometry {
-            return Some(origin);
+        if let Some(geometry) = self.test_geometry {
+            return geometry.origin;
         }
         let position = self.window.as_ref()?.inner_position().ok()?;
         Some((position.x, position.y))
@@ -1524,9 +1551,12 @@ impl WindowApp {
         };
         // Read once per drag: see `window_origin`.
         self.drag_origin = self.window_origin();
+        // The press x is rounded the same way as the cursor x the drag later
+        // compares it with, so the start threshold is exact.
+        let press_x = self.cursor_signed.map_or(px as i32, |(x, _)| x);
         self.tab_drag = Some(TabDrag::new(
             tab,
-            px as i32,
+            press_x,
             self.app.tabs().len(),
             self.drag_origin.is_some(),
         ));
@@ -4151,13 +4181,27 @@ mod tests {
 
     #[test]
     fn without_a_position_the_drag_stays_a_reorder() {
-        let mut w = WindowApp::new_for_test_with_tabs(2); // no geometry: no origin
-                                                          // With no geometry at all a press cannot hit a tab; assert only that no
-                                                          // report claims OffBar and no drop is recorded after the same gestures.
+        // A window whose position the platform will not give: the drag can
+        // only reorder, so pulling down never leaves the bar or drops.
+        let mut w = drag_window(2);
+        w.clear_origin_for_test();
         w.press_tab_for_test(0);
         w.move_cursor_for_test((40, 200));
+        let report = w.drag_report();
+        assert_ne!(report.map(|r| r.phase), Some(DragPhase::OffBar));
+        assert!(report.and_then(|r| r.screen).is_none());
         w.release_left_for_test();
         assert!(w.take_requests().is_empty());
+        // A sideways move of 4 px or more inside the bar still starts it.
+        let centre = crate::render::tabs::TabBarLayout::compute(800, 20, 2).tabs[0]
+            .body
+            .w as i32
+            / 2;
+        w.press_tab_for_test(0);
+        w.move_cursor_for_test((centre + 6, 10));
+        let report = w.drag_report().expect("started");
+        assert_eq!(report.phase, DragPhase::InBar);
+        assert_eq!(report.screen, None);
     }
 
     #[test]
