@@ -3142,4 +3142,14 @@ mod tests {
             "the leftover result hid the listed tool"
         );
     }
+
+    #[test]
+    fn typing_clears_a_working_state_the_shell_itself_reported() {
+        let mut s = job_control_session();
+        s.send_input(b"printf '\\033]7501;state=working\\007'\n")
+            .unwrap();
+        assert!(drive_until(&mut s, |s| s.state() == TabState::Working));
+        s.note_user_input();
+        assert_ne!(s.state(), TabState::Working);
+    }
 }
