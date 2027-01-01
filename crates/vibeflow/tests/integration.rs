@@ -49,6 +49,12 @@ fn feed_and_track(
                     // integration test just observes the tracker state unchanged.
                     (tracker.state(), false)
                 }
+                DispatchEvent::StatusQuery
+                | DispatchEvent::StatusReport(_)
+                | DispatchEvent::FullReset => {
+                    // Handled by the session, not by the tracker.
+                    (tracker.state(), false)
+                }
                 DispatchEvent::PassThrough(bytes) => {
                     // Real PTY/terminal-grid path (Stage 3+) would forward bytes
                     // here. For Stage 2, observing output through the tracker

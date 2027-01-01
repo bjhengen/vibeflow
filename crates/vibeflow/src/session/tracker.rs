@@ -134,6 +134,11 @@ impl AiStateTracker {
         }
     }
 
+    /// Forget everything seen so far. The config is kept.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.config);
+    }
+
     /// Current visual state.
     #[must_use]
     pub fn state(&self) -> TabState {
