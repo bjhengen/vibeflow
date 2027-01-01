@@ -3033,9 +3033,18 @@ mod tests {
 
     /// An interactive shell with job control, so that each command it runs
     /// gets a foreground process group of its own.
+    ///
+    /// HISTFILE keeps it away from the history of whoever runs the tests:
+    /// without their bashrc, bash cuts that file to its default 500 lines.
     fn job_control_session() -> PtySession {
         let mut s = PtySession::spawn(
-            &["/bin/bash", "--norc", "--noprofile"],
+            &[
+                "/usr/bin/env",
+                "HISTFILE=/dev/null",
+                "/bin/bash",
+                "--norc",
+                "--noprofile",
+            ],
             TrackerConfig::default(),
             1000,
         )
