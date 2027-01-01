@@ -54,6 +54,18 @@ vibeflow integrates AI tools at three levels of fidelity, each strictly better t
 
 Tier 1 is the goal; tiers 2 and 3 ensure the experience is never broken on day one.
 
+## Relationship to OSC 7501
+
+vibeflow also reads OSC 7501, the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (a draft, revision 0.4, maintained outside this project), and answers its support query. Both protocols are supported. OSC 1338 is unchanged: same wire format, keys and states.
+
+When both speak in the same tab, OSC 7501 wins:
+
+- While a program reports through OSC 7501, OSC 1338 frames in that tab are ignored, and the Tier 3 heuristic does not guess about that program.
+- The program's first report replaces whatever OSC 1338, prompt markers or the heuristic had put on the tab.
+- OSC 1338 frames are accepted again once the program has cleared its status or has exited. A finished or failed result left behind by a program that has exited gives way to the next frame.
+
+OSC 7501 adds an `error` state, shown as a red stripe, which OSC 1338 does not have. vibeflow does not show the messages and titles sent with a report.
+
 ## Reference implementations
 
 - Rust: [`vibeflow-protocol`](https://crates.io/crates/vibeflow-protocol)

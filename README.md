@@ -18,17 +18,35 @@
 
 ## The idea
 
-A modern terminal renders glyphs faster, but it doesn't know what's happening inside it. vibeflow does: every tab carries a small indicator stripe showing whether the program inside is **working**, **waiting on you**, or **done**. That awareness becomes especially valuable with AI assistants — you can glance at the tab bar and tell at a distance which conversations need you back, without alt-tabbing through them.
+A modern terminal renders glyphs faster, but it doesn't know what's happening inside it. vibeflow does: every tab carries a small indicator stripe showing whether the program inside is **working**, **finished**, **waiting on you**, **failed** or **idle**. That awareness becomes especially valuable with AI assistants — you can glance at the tab bar and tell at a distance which conversations need you back, without alt-tabbing through them.
 
-State arrives via the **OSC 1338 protocol**, an open standard for AI-tool state signalling in terminals — published in this repo as a [Rust crate](https://crates.io/crates/vibeflow-protocol) and a [TypeScript binding](https://www.npmjs.com/package/vibeflow-protocol).
+Current Claude Code and Pi tell vibeflow their state themselves, with nothing to set up. Other programs can do the same through either of two protocols: the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), or vibeflow's own **OSC 1338**, published in this repo as a [Rust crate](https://crates.io/crates/vibeflow-protocol) and a [TypeScript binding](https://www.npmjs.com/package/vibeflow-protocol). For AI tools that report nothing, vibeflow makes an educated guess.
 
 ## How vibeflow learns the state
 
+| Stripe | What it means |
+|---|---|
+| Blue | Working |
+| Green | Finished |
+| Amber, pulsing | Waiting on you |
+| Red | Failed |
+| Gray | Idle |
+
+Only amber pulses, and you can [turn that off](#configuration). When a program reports through OSC 7501, green and red stay until you type or paste in that tab, or the program reports something new. Scrolling, clicking, shortcuts and switching tabs do not clear them.
+
 Three tiers, in priority order:
 
-1. **Tier 1 — Native OSC 1338.** The AI tool emits a one-shot escape sequence on each state transition (`working`, `waiting`, `done`). Used today for Claude Code via shell-hook configuration (see Quick start).
+1. **Tier 1 — The program says so.** The program prints a short escape sequence, which the terminal reads and does not display, whenever its state changes. vibeflow understands the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501, draft revision 0.4) first, and OSC 1338 second. While a program reports through OSC 7501, OSC 1338 frames in that tab are ignored and the heuristic does not guess about it.
 2. **Tier 2 — Wrapper shims.** Drop-in launchers (e.g. `vibeflow-claude`) that watch the tool's output and emit OSC 1338 on its behalf — for tools that don't natively support it. *(Planned, post-v0.1.)*
-3. **Tier 3 — `/proc` heuristic.** As a fallback for tools in the configured AI list (`[ai] tools`), vibeflow infers state from foreground-process activity and output silence. It matches the foreground process by name and transparently resolves interpreter-wrapped CLIs — e.g. Codex, shipped as `node /usr/bin/codex`, is detected as `codex` rather than `node`. Lower-fidelity, but works for unknown tools.
+3. **Tier 3 — `/proc` heuristic.** As a fallback for tools in the configured AI list (`[ai] tools`), vibeflow infers state from foreground-process activity and output silence: blue while output arrives, amber after it goes quiet. This is a guess, so amber can mean only that the tool is quiet, and it never shows green or red. It matches the foreground process by name and transparently resolves interpreter-wrapped CLIs — e.g. Codex, shipped as `node /usr/bin/codex`, is detected as `codex` rather than `node`. Lower-fidelity, but works for tools that report nothing.
+
+### Works with no setup
+
+- Claude Code 2.1.295 or later.
+- Pi 1.1.0 or later.
+- Any other program that speaks OSC 7501.
+
+A program that reports this way and is then killed does not leave its tab stuck: blue, amber or gray goes away by itself, also in a plain shell. Over SSH, vibeflow sees `ssh` as the running program, so a program killed on the remote machine can keep its colour until `ssh` exits, unless the remote shell sends OSC 133 prompt markers. vibeflow does not show the messages and titles that a program sends with a report.
 
 ## Features (v0.1)
 
@@ -42,7 +60,7 @@ Three tiers, in priority order:
 - Block (Alt+drag) and shift-extend selection; clipboard via arboard.
 - xterm-style modifier arrow keys.
 - Hot-reload config (`~/.config/vibeflow/config.toml`).
-- OSC 1338 native AI-state + `/proc` heuristic fallback.
+- AI state reported by the program (OSC 7501 or OSC 1338), with a `/proc` heuristic fallback.
 - OSC 52 clipboard write (for `vim "+y`, tmux pass-through, remote SSH copy)
   — read intentionally not implemented for security reasons.
 
@@ -59,7 +77,7 @@ Three tiers, in priority order:
 cargo install vibeflow
 ```
 
-You'll also want the protocol crate for the `vibeflow-emit` CLI used by AI-tool hooks:
+The protocol crate provides the `vibeflow-emit` CLI for your own hooks and scripts. Current Claude Code and Pi do not need it; the [hooks for older Claude Code](#make-ai-state-work-with-claude-code) do:
 
 ```sh
 cargo install vibeflow-protocol
@@ -87,11 +105,21 @@ cargo build --release
 
 ## Quick start
 
-Launch `vibeflow`. New tab: `Ctrl+Shift+T`. Cycle tabs: `Ctrl+Tab` / `Ctrl+Shift+Tab`.
+Launch `vibeflow`. If you use Claude Code 2.1.295 or later, or Pi 1.1.0 or later, there is nothing to set up: run `claude` or `pi` in a tab and the stripe follows it.
+
+New tab: `Ctrl+Shift+T`. Cycle tabs: `Ctrl+Tab` / `Ctrl+Shift+Tab`.
 
 ### Make AI-state work with Claude Code
 
-Add these hooks to `~/.claude/settings.json` so Claude Code reports its state to vibeflow (the **five-hook** set — fewer than five and you'll see spurious flickering during multi-tool-call turns; this is a Claude Code semantic, not a vibeflow bug):
+What you need depends on your version (`claude --version`):
+
+- **2.1.295 or later:** nothing. Claude Code reports its state to vibeflow by itself.
+- **2.1.139 to 2.1.294:** update Claude Code. These versions do not report their state, and they run hooks without terminal access, so hooks cannot reach vibeflow either. Until you update, the tab shows the Tier-3 guess.
+- **Before 2.1.139:** add the hooks below.
+
+Since 2.1.139, Claude Code runs hooks without terminal access. If you added these hooks earlier and have updated since, they no longer do anything.
+
+For versions before 2.1.139, add these hooks to `~/.claude/settings.json` (the **five-hook** set — fewer than five and you'll see spurious flickering during multi-tool-call turns; this is a Claude Code semantic, not a vibeflow bug):
 
 ```json
 {
@@ -105,11 +133,11 @@ Add these hooks to `~/.claude/settings.json` so Claude Code reports its state to
 }
 ```
 
-For other tools (Codex, opencode, aider, …) — the same shape if the tool exposes equivalent hooks. Until Tier-2 wrapper shims land, the Tier-3 `/proc` heuristic is the fallback (lower-fidelity).
+For other tools (Codex, opencode, aider, …), the Tier-3 `/proc` heuristic is the fallback (lower-fidelity) until Tier-2 wrapper shims land. A tool whose hooks can write to the terminal can call `vibeflow-emit` from them, in the same shape as above.
 
 ### Plain-shell caveat
 
-vibeflow is a faithful renderer of the signals it receives. A **bare shell** (no OSC 133 prompt-marker integration, no AI tool) emits no state signal — so a tab that was previously in **waiting** state (amber) can legitimately persist amber until the next AI-tool turn or until OSC 133 prompt markers are enabled in your `PS1`. This is the intended *"needs you, still unacknowledged"* semantics, not a stuck state. Bash users wanting prompt-driven recovery in plain shells should enable OSC 133 in their prompt; a typical addition:
+This applies to OSC 1338 only, for example from your own hooks or scripts. vibeflow is a faithful renderer of the signals it receives. A **bare shell** (no OSC 133 prompt-marker integration, no AI tool) emits no state signal — so a tab that OSC 1338 put in the **waiting** state (amber) can legitimately persist amber until the next OSC 1338 frame or until OSC 133 prompt markers are enabled in your `PS1`. This is the intended *"needs you, still unacknowledged"* semantics, not a stuck state. Bash users wanting prompt-driven recovery in plain shells should enable OSC 133 in their prompt; a typical addition:
 
 ```sh
 # In ~/.bashrc (after any other PS1 customisation)
@@ -127,7 +155,7 @@ vibeflow --import-colors path/to/scheme.itermcolors [--overwrite]
 
 Themes land in `~/.config/vibeflow/themes/` and can be selected via the tab context menu or the `[colors] preset` config key.
 
-The `waiting`-state indicator pulses by default. Over VNC (or another remote/software X server) that continuous animation can cause full-screen flicker — each pulse frame re-presents the whole surface, which the remote re-encodes as a full-screen update. Render the indicator steady instead with:
+The `waiting`-state indicator pulses by default; the other colours are steady. Over VNC (or another remote/software X server) that continuous animation can cause full-screen flicker — each pulse frame re-presents the whole surface, which the remote re-encodes as a full-screen update. Render the indicator steady instead with:
 
 ```toml
 [ui]
@@ -135,6 +163,13 @@ indicator_pulse = false
 ```
 
 Local GPU displays are unaffected and can keep the default.
+
+The red of a failed run can be changed with `[colors] indicator_error`. Colours in the config need eight hex digits; this is the default:
+
+```toml
+[colors]
+indicator_error = "#FF4D4DFF"
+```
 
 OSC 52 clipboard *write* (used by `vim "+y`, tmux, remote-SSH copy) is honored
 by default, which means terminal output can set your system clipboard. To stop
@@ -167,14 +202,19 @@ To see which version you are running: `vibeflow --version`, or open About (`Ctrl
 
 ## Protocol
 
-The OSC 1338 wire format is specified in [`docs/protocol.md`](docs/protocol.md). Reference implementations:
+vibeflow reads two protocols:
+
+- **OSC 7501**, the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status), a draft (revision 0.4) maintained outside this project. A program first asks whether the terminal understands it, and vibeflow answers that it does.
+- **OSC 1338**, vibeflow's own. Its wire format is specified in [`docs/protocol.md`](docs/protocol.md), which also says [how the two work together](docs/protocol.md#relationship-to-osc-7501).
+
+Reference implementations of OSC 1338:
 
 - Rust: [`vibeflow-protocol`](https://crates.io/crates/vibeflow-protocol) (includes the `vibeflow-emit` CLI).
 - TypeScript: [`vibeflow-protocol`](https://www.npmjs.com/package/vibeflow-protocol) on npm.
 
 ## Contributing / testing
 
-See [`docs/TESTING.md`](docs/TESTING.md) for the local test matrix. CI runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace --all-targets`, `cargo doc`, two 60-second fuzz runs (protocol parser + OSC dispatcher), and the npm binding build/test.
+See [`docs/TESTING.md`](docs/TESTING.md) for the local test matrix. CI runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace --all-targets`, `cargo doc`, three 60-second fuzz runs (protocol parser, OSC dispatcher and program status parser), and the npm binding build/test.
 
 ## License
 
