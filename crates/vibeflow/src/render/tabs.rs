@@ -197,6 +197,8 @@ impl TabBarLayout {
     }
 }
 
+// The layout tests sit beside the layout code, above the renderer.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
