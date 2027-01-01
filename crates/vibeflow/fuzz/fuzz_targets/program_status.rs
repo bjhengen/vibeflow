@@ -8,6 +8,12 @@ fuzz_target!(|params: &str| {
         return;
     };
     let (Report::Set { id, .. } | Report::Clear { id }) = report;
+    // A report that names an id never falls back to the root record.
+    let names_an_id = params
+        .split(':')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(key, _)| key.trim() == "id");
+    assert!(!names_an_id || id.is_some());
     if let Some(id) = id {
         assert!(!id.is_empty());
         assert!(id.len() <= 128);

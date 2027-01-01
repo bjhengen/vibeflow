@@ -1,7 +1,8 @@
 //! OSC 7501 program status reports: a program in a tab says what it is doing.
 //!
 //! The parameters are whatever a program printed, so they are hostile input.
-//! A malformed pair is skipped; a report over any limit is discarded whole.
+//! A malformed pair is skipped, except that a malformed `id` voids the report;
+//! a report over any limit is discarded whole.
 
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
@@ -77,7 +78,9 @@ pub fn parse(params: &str) -> Option<Message> {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
-        if key.is_empty() || !value.bytes().all(is_value_byte) {
+        // `id` is never skipped for its bytes: the report would then address
+        // the root record. The grammar check below rejects it instead.
+        if key.is_empty() || (key != "id" && !value.bytes().all(is_value_byte)) {
             continue;
         }
         if key.len() > MAX_KEY_LEN {
@@ -223,6 +226,8 @@ mod tests {
         assert_eq!(ok("state=working:state=do!ne"), set(ProgramState::Working));
         no("state=working:state=paused");
         assert_eq!(ok("state=working:id=a//b:id=c"), set_id("c"));
+        assert_eq!(ok("state=working:id=a*:id=c"), set_id("c"));
+        no("state=working:id=c:id=a*");
     }
 
     #[test]
@@ -253,12 +258,19 @@ mod tests {
             "a/",
             "a//b",
             "a=b",
+            "a!b",
+            "my worker",
+            "a*",
+            "é",
+            "a;b",
             &long_segment,
             nine,
             &too_long,
         ] {
             no(&format!("state=working:id={id}"));
         }
+        // Falling back to the root record here would clear everything.
+        no("state=clear:id=my worker");
     }
 
     #[test]
