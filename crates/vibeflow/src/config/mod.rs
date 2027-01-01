@@ -136,6 +136,7 @@ pub struct Colors {
     pub indicator_working: [f32; 4],
     pub indicator_waiting: [f32; 4],
     pub indicator_inactive: [f32; 4],
+    pub indicator_error: [f32; 4],
     pub menu_bg: [f32; 4],
     pub menu_border: [f32; 4],
     pub menu_text: [f32; 4],
@@ -239,6 +240,7 @@ impl Config {
                 indicator_working: rgba(0x33, 0x99, 0xFF, 0xFF),
                 indicator_waiting: rgba(0xFF, 0xAA, 0x00, 0xFF),
                 indicator_inactive: rgba(0x88, 0x88, 0x88, 0xFF),
+                indicator_error: rgba(0xFF, 0x4D, 0x4D, 0xFF),
                 menu_bg: rgba(0x1a, 0x1a, 0x22, 0xFF),
                 menu_border: rgba(0x2a, 0x2a, 0x35, 0xFF),
                 menu_text: rgba(0xe8, 0xe8, 0xec, 0xFF),
@@ -272,6 +274,7 @@ impl Config {
                     "opencode".to_owned(),
                     "aider".to_owned(),
                     "cursor-agent".to_owned(),
+                    "pi".to_owned(),
                 ],
                 heuristic_silence_ms: 4000,
                 stale_state_timeout_s: 30,
@@ -610,6 +613,11 @@ fn apply_colors(out: &mut Colors, section: schema::ColorsSection, errors: &mut V
         "indicator_inactive",
         &mut out.indicator_inactive,
         section.indicator_inactive,
+    );
+    apply(
+        "indicator_error",
+        &mut out.indicator_error,
+        section.indicator_error,
     );
     apply("menu_bg", &mut out.menu_bg, section.menu_bg);
     apply("menu_border", &mut out.menu_border, section.menu_border);
@@ -977,6 +985,21 @@ blink_ms = 250
     }
 
     #[test]
+    fn indicator_error_defaults_to_red_and_can_be_overridden() {
+        assert_eq!(
+            Config::default_values().colors.indicator_error,
+            rgba(0xFF, 0x4D, 0x4D, 0xFF)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[colors]\nindicator_error = \"#112233ff\"\n").unwrap();
+        let (cf, errors) = Config::load(&path);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(cf.colors.indicator_error, rgba(0x11, 0x22, 0x33, 0xFF));
+    }
+
+    #[test]
     fn load_bad_color_collects_error_keeps_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1198,6 +1221,7 @@ menu_focus_bg      = "#0000ffff"
                 "opencode".to_owned(),
                 "aider".to_owned(),
                 "cursor-agent".to_owned(),
+                "pi".to_owned(),
             ]
         );
         assert_eq!(cf.ai.heuristic_silence_ms, 4000);

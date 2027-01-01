@@ -1,6 +1,6 @@
-//! `PtySession` — one tab's PTY child, reader thread, OSC dispatcher, and AI-state
-//! tracker, and `alacritty_terminal::Term`. All driven from the main thread
-//! via a single-producer single-consumer channel.
+//! `PtySession` — one tab's PTY child, reader thread, OSC dispatcher, AI-state
+//! tracker, program status records, and `alacritty_terminal::Term`. All driven
+//! from the main thread via a single-producer single-consumer channel.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,7 +15,8 @@ use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::Child;
 
-use crate::session::osc::{DispatchEvent, OscDispatcher};
+use crate::session::osc::{DispatchEvent, OscDispatcher, PromptMarker};
+use crate::session::program_status::{Report, StatusStore, QUERY_REPLY};
 use crate::session::pty::{spawn_pty, PtyHandles};
 use crate::session::tracker::{AiStateTracker, TabState, TrackerConfig, TrackerInput};
 
@@ -53,11 +54,11 @@ const READER_CHANNEL_CAPACITY: usize = 512;
 /// froze the entire window.
 const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// #31: bytes of unwritten input past which mouse-motion reports are dropped
-/// instead of queued. In healthy operation the writer thread drains within
-/// microseconds and the queue sits at zero, so this only fires against a tab
-/// whose app has stopped reading its stdin — where a stale cursor position is
-/// worthless anyway. Sized at one pty input buffer.
+/// #31: bytes of unwritten input past which mouse-motion reports and query
+/// replies are dropped instead of queued. In healthy operation the writer
+/// thread drains within microseconds and the queue sits at zero, so this only
+/// fires against a tab whose app has stopped reading its stdin — where a stale
+/// cursor position is worthless anyway. Sized at one pty input buffer.
 const MOTION_QUEUE_WATERMARK: usize = 4 * 1024;
 
 /// #31: hard ceiling on unwritten input. Keystrokes and pastes queue up to here
@@ -156,6 +157,7 @@ impl TabLabel {
             TabState::Waiting => "waiting",
             TabState::Done => "done",
             TabState::Idle => "idle",
+            TabState::Error => "error",
         }
     }
 
@@ -180,7 +182,7 @@ impl TabLabel {
 /// changed and the renderer should refresh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
-    /// State of the per-session tracker just changed to this value.
+    /// The tab's state just changed to this value.
     StateChanged(TabState),
     /// Bytes were consumed by [`Term`]; the grid changed. The renderer reads
     /// the current grid via [`PtySession::term`] / [`crate::app::App::active_term`].
@@ -245,7 +247,8 @@ pub struct PtySession {
     /// `send_input` can report it. The failing call cannot report it itself,
     /// because it no longer performs the write.
     writer_failed: Arc<AtomicBool>,
-    /// #31: how many mouse-motion reports this session has discarded.
+    /// #31: how many mouse-motion reports and query replies this session has
+    /// discarded.
     dropped_motion: u64,
     /// The PTY master. Kept alive on the main thread; the reader thread holds a
     /// cloned `Box<dyn Read + Send>` whose lifetime is independent of this
@@ -269,9 +272,11 @@ pub struct PtySession {
     term: SessionTerm,
     /// Per-session state tracker.
     tracker: AiStateTracker,
+    /// OSC 7501 records. What they show takes precedence over the tracker.
+    status: StatusStore,
     /// True until either the child exits or the reader-thread errors out.
     alive: bool,
-    /// Display label for the tab bar. Updated automatically when the tracker
+    /// Display label for the tab bar. Updated automatically when the tab's
     /// state changes (default policy = shell binary + state); overridable via
     /// [`Self::set_label`].
     label: TabLabel,
@@ -341,7 +346,7 @@ pub struct PtySession {
     detected_ai_tool: Option<String>,
     /// True once [`Self::set_label`] installed a custom subtitle;
     /// [`Self::refresh_default_subtitle`] then leaves the subtitle alone
-    /// instead of re-deriving it from tracker state on every transition.
+    /// instead of re-deriving it from the tab's state on every transition.
     custom_subtitle: bool,
 }
 
@@ -353,8 +358,10 @@ enum InputPriority {
     /// event. Queued up to `MAX_QUEUED_INPUT_BYTES`. Dropping a button press
     /// would desynchronize the app's own mouse state machine.
     Interactive,
-    /// A mouse-motion report: a resampled position, not an event. Dropped once
-    /// the queue passes `MOTION_QUEUE_WATERMARK`.
+    /// Nothing a person did: a mouse-motion report (a resampled position, not
+    /// an event) or the reply to a program's status query, which output can ask
+    /// for without limit. Dropped once the queue passes
+    /// `MOTION_QUEUE_WATERMARK`.
     Droppable,
 }
 
@@ -455,6 +462,7 @@ impl PtySession {
             parser: Processor::new(),
             term,
             tracker: AiStateTracker::new(config),
+            status: StatusStore::default(),
             alive: true,
             label,
             bell,
@@ -478,10 +486,13 @@ impl PtySession {
         })
     }
 
-    /// Current visual state of this session's tab.
+    /// Current visual state of this session's tab: what the program status
+    /// records show, else the tracker's state.
     #[must_use]
     pub fn state(&self) -> TabState {
-        self.tracker.state()
+        self.status
+            .tab_state()
+            .unwrap_or_else(|| self.tracker.state())
     }
 
     /// Read-only access to the tab's label.
@@ -507,7 +518,7 @@ impl PtySession {
         self.label.title = title;
     }
 
-    /// Recompute the activity subtitle (line 2) from the current tracker
+    /// Recompute the activity subtitle (line 2) from the current tab
     /// state. Called on every state transition. The subtitle is activity-
     /// driven unless [`Self::set_label`] installed a custom one (interactive
     /// rename via [`Self::set_title`] overrides only the title, never the
@@ -520,13 +531,37 @@ impl PtySession {
         if self.custom_subtitle {
             return;
         }
-        self.label.subtitle = TabLabel::subtitle_for(self.tracker.state()).to_string();
+        self.label.subtitle = TabLabel::subtitle_for(self.state()).to_string();
+    }
+
+    /// The person typed or pasted into this tab, so a finished or failed
+    /// result has been seen. Returns whether [`Self::state`] changed, which
+    /// needs a redraw.
+    ///
+    /// Not part of [`Self::send_input`]: mouse reports, wheel events and query
+    /// replies go through there too, and none of them acknowledges a result.
+    pub fn note_user_input(&mut self) -> bool {
+        let before = self.state();
+        self.status.user_input();
+        self.refresh_default_subtitle();
+        self.state() != before
+    }
+
+    /// If the tab's state is no longer `before`, refresh the subtitle and push
+    /// a [`SessionEvent::StateChanged`].
+    fn report_state_change(&mut self, before: TabState, events: &mut Vec<SessionEvent>) {
+        let state = self.state();
+        if state != before {
+            self.refresh_default_subtitle();
+            events.push(SessionEvent::StateChanged(state));
+        }
     }
 
     /// Drain every pending byte chunk off the reader channel, run each through
-    /// the dispatcher, route resulting events into the tracker AND the per-session
-    /// `Term`, and return the public-facing [`SessionEvent`]s for the App.
-    /// Non-blocking — returns immediately if the channel is empty.
+    /// the dispatcher, route resulting events into the tracker, the program
+    /// status records AND the per-session `Term`, and return the public-facing
+    /// [`SessionEvent`]s for the App. Non-blocking
+    /// — returns immediately if the channel is empty.
     pub fn poll(&mut self, now: Instant) -> Vec<SessionEvent> {
         let mut events = Vec::new();
         self.output_pending = false;
@@ -550,94 +585,15 @@ impl PtySession {
             match recv {
                 Ok(chunk) => {
                     consumed += chunk.len();
-                    for ev in self.dispatcher.feed(&chunk) {
-                        match ev {
-                            DispatchEvent::AiState(frame) => {
-                                if self.tracker.on_input(TrackerInput::AiFrame(frame), now) {
-                                    self.refresh_default_subtitle();
-                                    events.push(SessionEvent::StateChanged(self.tracker.state()));
-                                }
-                            }
-                            DispatchEvent::Prompt(marker) => {
-                                if self.tracker.on_input(TrackerInput::Prompt(marker), now) {
-                                    self.refresh_default_subtitle();
-                                    events.push(SessionEvent::StateChanged(self.tracker.state()));
-                                }
-                            }
-                            DispatchEvent::SetTitle(title) => {
-                                tracing::debug!(
-                                    title = %title,
-                                    user_renamed = self.user_renamed,
-                                    respect_osc_title = self.respect_osc_title,
-                                    "OSC SetTitle received"
-                                );
-                                if self.respect_osc_title && !self.user_renamed {
-                                    let display = if !self.title_strip_prefix.is_empty() {
-                                        title
-                                            .strip_prefix(&self.title_strip_prefix)
-                                            .map(str::to_owned)
-                                            .unwrap_or(title)
-                                    } else {
-                                        title
-                                    };
-                                    if self.label.title != display {
-                                        self.label.title = display;
-                                        events.push(SessionEvent::TermUpdated);
-                                    }
-                                }
-                                // else: silently dropped — config disabled OSC
-                                // titles, or user-renamed wins.
-                            }
-                            DispatchEvent::Osc52Write { selection, text } => {
-                                if self.allow_osc52_write {
-                                    events.push(SessionEvent::Osc52ClipboardWrite {
-                                        selection,
-                                        text,
-                                    });
-                                } else {
-                                    // Config disabled OSC 52 clipboard writes:
-                                    // drop silently so untrusted output cannot
-                                    // overwrite the system clipboard.
-                                    tracing::debug!(
-                                        bytes = text.len(),
-                                        "OSC 52 clipboard write dropped (allow_osc52_write = false)"
-                                    );
-                                }
-                            }
-                            DispatchEvent::PassThrough(bytes) => {
-                                // Issue #7 (v0.1.4): OutputObserved can drive a
-                                // Tier-3 transition (Active/Idle/Waiting → Working).
-                                // Surface it as StateChanged so the tab repaints and
-                                // its cached subtitle refreshes — not just TermUpdated.
-                                if self.tracker.on_input(TrackerInput::OutputObserved, now) {
-                                    self.refresh_default_subtitle();
-                                    events.push(SessionEvent::StateChanged(self.tracker.state()));
-                                }
-                                // A 0x07 in here is not necessarily a bell: the
-                                // dispatcher forwards OSCs it does not handle
-                                // (OSC 8 hyperlinks, for one) with their BEL
-                                // terminator intact (#37). The parser knows the
-                                // difference and reports a real bell through
-                                // `self.bell`, read below.
-                                for &byte in &bytes {
-                                    self.parser.advance(&mut self.term, byte);
-                                }
-                                // #10: defer to a single coalesced TermUpdated per
-                                // poll (the dispatcher yields many PassThrough
-                                // segments per drain → one-per-segment redraws
-                                // were pure churn).
-                                had_passthrough = true;
-                            }
-                        }
-                    }
-                    if self.bell.take_rang() {
-                        events.push(SessionEvent::Bell);
-                    }
+                    had_passthrough |= self.process_chunk(&chunk, now, &mut events);
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if self.alive {
                         self.alive = false;
+                        let before = self.state();
+                        self.status.program_ended();
+                        self.report_state_change(before, &mut events);
                         events.push(SessionEvent::Died);
                     }
                     break;
@@ -649,6 +605,120 @@ impl PtySession {
         }
         self.last_poll_bytes = consumed;
         events
+    }
+
+    /// Dispatch one chunk of the child's output and push the events it causes.
+    /// Returns whether anything was passed through to the `Term`.
+    fn process_chunk(
+        &mut self,
+        chunk: &[u8],
+        now: Instant,
+        events: &mut Vec<SessionEvent>,
+    ) -> bool {
+        let mut had_passthrough = false;
+        // Read from /proc at most once, and only if a report needs it.
+        let mut foreground: Option<Option<i32>> = None;
+        for ev in self.dispatcher.feed(chunk) {
+            let before = self.state();
+            match ev {
+                DispatchEvent::AiState(frame) => {
+                    // A program that reports through OSC 7501 wins.
+                    if !self.status.is_live() {
+                        self.status.yield_leftovers();
+                        self.tracker.on_input(TrackerInput::AiFrame(frame), now);
+                    }
+                }
+                DispatchEvent::Prompt(marker) => {
+                    if marker == PromptMarker::PromptStart {
+                        self.status.program_ended();
+                    }
+                    self.tracker.on_input(TrackerInput::Prompt(marker), now);
+                }
+                DispatchEvent::StatusReport(report) => {
+                    // What the tracker held before this program began
+                    // reporting must not come back when its records go.
+                    if matches!(report, Report::Set { .. }) && !self.status.is_live() {
+                        self.tracker.reset();
+                        self.heuristic_was_active = false;
+                    }
+                    let shell = self.child_pid();
+                    let foreground = *foreground.get_or_insert_with(|| {
+                        shell.and_then(crate::session::proc_watch::foreground_pgid)
+                    });
+                    self.status.apply(report, foreground, shell);
+                }
+                DispatchEvent::StatusQuery => {
+                    // A failed write shows on the next keystroke. A dropped
+                    // reply is acceptable, because the program is not reading
+                    // its input.
+                    let _ = self.enqueue(QUERY_REPLY, InputPriority::Droppable);
+                }
+                DispatchEvent::FullReset => self.status.reset(),
+                DispatchEvent::SetTitle(title) => {
+                    tracing::debug!(
+                        title = %title,
+                        user_renamed = self.user_renamed,
+                        respect_osc_title = self.respect_osc_title,
+                        "OSC SetTitle received"
+                    );
+                    if self.respect_osc_title && !self.user_renamed {
+                        let display = if !self.title_strip_prefix.is_empty() {
+                            title
+                                .strip_prefix(&self.title_strip_prefix)
+                                .map(str::to_owned)
+                                .unwrap_or(title)
+                        } else {
+                            title
+                        };
+                        if self.label.title != display {
+                            self.label.title = display;
+                            events.push(SessionEvent::TermUpdated);
+                        }
+                    }
+                    // else: silently dropped — config disabled OSC
+                    // titles, or user-renamed wins.
+                }
+                DispatchEvent::Osc52Write { selection, text } => {
+                    if self.allow_osc52_write {
+                        events.push(SessionEvent::Osc52ClipboardWrite { selection, text });
+                    } else {
+                        // Config disabled OSC 52 clipboard writes:
+                        // drop silently so untrusted output cannot
+                        // overwrite the system clipboard.
+                        tracing::debug!(
+                            bytes = text.len(),
+                            "OSC 52 clipboard write dropped (allow_osc52_write = false)"
+                        );
+                    }
+                }
+                DispatchEvent::PassThrough(bytes) => {
+                    // Issue #7 (v0.1.4): OutputObserved can drive a
+                    // Tier-3 transition (Active/Idle/Waiting → Working).
+                    // Surface it as StateChanged so the tab repaints and
+                    // its cached subtitle refreshes — not just TermUpdated.
+                    self.tracker.on_input(TrackerInput::OutputObserved, now);
+                    // A 0x07 in here is not necessarily a bell: the
+                    // dispatcher forwards OSCs it does not handle
+                    // (OSC 8 hyperlinks, for one) with their BEL
+                    // terminator intact (#37). The parser knows the
+                    // difference and reports a real bell through
+                    // `self.bell`, read below.
+                    for &byte in &bytes {
+                        self.parser.advance(&mut self.term, byte);
+                    }
+                    // #10: defer to a single coalesced TermUpdated per
+                    // poll (the dispatcher yields many PassThrough
+                    // segments per drain → one-per-segment redraws
+                    // were pure churn).
+                    had_passthrough = true;
+                }
+            }
+            self.report_state_change(before, events);
+        }
+        if self.bell.take_rang() {
+            events.push(SessionEvent::Bell);
+        }
+        had_passthrough
     }
 
     /// #31: hand `bytes` to the writer thread. Never blocks — the UI thread
@@ -667,7 +737,8 @@ impl PtySession {
             if self.dropped_motion % 500 == 0 {
                 tracing::debug!(
                     dropped = self.dropped_motion,
-                    "dropping mouse-motion reports; this tab's app is not reading its stdin"
+                    "dropping mouse-motion reports and query replies; \
+                     this tab's app is not reading its stdin"
                 );
             }
             return Ok(());
@@ -724,6 +795,12 @@ impl PtySession {
         self.enqueue(bytes, InputPriority::Droppable)
     }
 
+    /// Handle `bytes` as if the child had printed them (test-only).
+    #[cfg(test)]
+    pub(crate) fn feed_output(&mut self, bytes: &[u8]) {
+        self.process_chunk(bytes, Instant::now(), &mut Vec::new());
+    }
+
     /// #31: bytes queued for the writer thread and not yet written
     /// (test-only instrumentation, like `last_poll_bytes`).
     #[cfg(test)]
@@ -732,7 +809,8 @@ impl PtySession {
         self.queued_bytes.load(Ordering::Relaxed)
     }
 
-    /// #31: mouse-motion reports discarded so far (test-only).
+    /// #31: mouse-motion reports and query replies discarded so far
+    /// (test-only).
     #[cfg(test)]
     #[must_use]
     pub(crate) fn dropped_motion_count(&self) -> u64 {
@@ -744,9 +822,9 @@ impl PtySession {
     pub fn tick(&mut self, now: Instant) -> Vec<SessionEvent> {
         // v0.1.4 (#7): state can change outside `tracker.tick()` — the heuristic
         // falling-edge clear (Change C) and the rising-edge OutputObserved
-        // promotion. Accumulate any change so it surfaces as a single
-        // StateChanged event (and refreshes the cached subtitle).
-        let mut state_changed = false;
+        // promotion. Comparing with the state on entry surfaces any of them as
+        // a single StateChanged event (and refreshes the cached subtitle).
+        let before = self.state();
         // Stage 11: Tier 3 foreground-process check, throttled.
         let due = match self.last_proc_check {
             Some(last) => now.saturating_duration_since(last) >= self.proc_check_interval,
@@ -754,6 +832,14 @@ impl PtySession {
         };
         if due {
             self.last_proc_check = Some(now);
+            // A killed program cannot say that it stopped, and a plain shell
+            // sends no prompt marker, so look at who is in the foreground.
+            if self.status.watches_foreground() {
+                let foreground = self
+                    .child_pid()
+                    .and_then(crate::session::proc_watch::foreground_pgid);
+                self.status.foreground_is(foreground);
+            }
             // Only read /proc and update the heuristic when there are tools to
             // match; an empty list means the feature is unconfigured, so we
             // leave the heuristic flag untouched (allows set_heuristic_active
@@ -771,31 +857,31 @@ impl PtySession {
                 let matched_name: Option<String> = candidates
                     .into_iter()
                     .find(|name| self.tools_list.iter().any(|t| t == name));
-                let matched = matched_name.is_some();
+                // A program that reports its state needs no guessing, but is
+                // still named for the confirm-on-close dialog.
+                let matched = matched_name.is_some() && !self.status.heuristic_muted();
                 self.detected_ai_tool = matched_name;
                 let was_armed = self.heuristic_was_active;
                 // Change C (#7): the active→inactive edge clears a Tier-3 Waiting
-                // tab; capture it so it surfaces as StateChanged.
-                state_changed |= self.tracker.set_heuristic_active(matched);
+                // tab.
+                self.tracker.set_heuristic_active(matched);
                 self.heuristic_was_active = matched;
                 // Rising edge: heuristic just armed. Synthesize an OutputObserved so
                 // the tracker promotes Active/Idle → Working AND seeds last_output_at
                 // for the silence guard. Real subsequent output bytes will refresh
                 // the baseline; pure silence lets the heuristic-silence timer fire.
                 if matched && !was_armed {
-                    state_changed |= self
-                        .tracker
+                    // A result left on the tab would hide the new tool.
+                    self.status.yield_leftovers();
+                    self.tracker
                         .on_input(crate::session::tracker::TrackerInput::OutputObserved, now);
                 }
             }
         }
-        state_changed |= self.tracker.tick(now);
-        if state_changed {
-            self.refresh_default_subtitle();
-            vec![SessionEvent::StateChanged(self.tracker.state())]
-        } else {
-            Vec::new()
-        }
+        self.tracker.tick(now);
+        let mut events = Vec::new();
+        self.report_state_change(before, &mut events);
+        events
     }
 
     /// Toggle the Tier 3 heuristic-silence inference. The App calls this when
@@ -877,10 +963,11 @@ impl PtySession {
         self.last_proc_check
     }
 
-    /// Stage 11: read-only accessor for the current tracker state. Same
-    /// rationale as `last_proc_check` — needed for integration tests.
+    /// Stage 11: read-only accessor for the tab's state, the same value as
+    /// [`Self::state`]. Same rationale as `last_proc_check` — needed for
+    /// integration tests.
     pub fn tracker_state(&self) -> crate::session::tracker::TabState {
-        self.tracker.state()
+        self.state()
     }
 
     /// v0.1.3 confirm-on-close: true when the controlling terminal's foreground
@@ -2194,7 +2281,7 @@ mod tests {
         );
     }
 
-    /// `TabLabel::subtitle_for` must map all five `TabState` variants to the
+    /// `TabLabel::subtitle_for` must map all six `TabState` variants to the
     /// expected word. Direct unit test of the extracted mapping function.
     #[test]
     fn refresh_subtitle_maps_all_states() {
@@ -2203,6 +2290,7 @@ mod tests {
         assert_eq!(TabLabel::subtitle_for(TabState::Waiting), "waiting");
         assert_eq!(TabLabel::subtitle_for(TabState::Done), "done");
         assert_eq!(TabLabel::subtitle_for(TabState::Idle), "idle");
+        assert_eq!(TabLabel::subtitle_for(TabState::Error), "error");
 
         // Integration: drive a state change through refresh_default_subtitle and
         // confirm the label's subtitle field is updated.
@@ -2746,5 +2834,331 @@ mod tests {
             after <= baseline + 25,
             "fds leaked across 50 spawn/drop cycles: baseline {baseline}, after {after}"
         );
+    }
+
+    /// A session whose child stays in the foreground and prints nothing, so
+    /// that a test can hand `process_chunk` the bytes itself.
+    fn quiet_session() -> PtySession {
+        PtySession::spawn(
+            &["/bin/sh", "-c", "sleep 60"],
+            TrackerConfig::default(),
+            1000,
+        )
+        .unwrap()
+    }
+
+    fn feed(s: &mut PtySession, bytes: &[u8], now: Instant) -> Vec<SessionEvent> {
+        let mut events = Vec::new();
+        s.process_chunk(bytes, now, &mut events);
+        events
+    }
+
+    #[test]
+    fn a_program_status_report_sets_the_tab_state() {
+        let mut s = quiet_session();
+        let now = Instant::now();
+        for (report, state, subtitle) in [
+            ("working", TabState::Working, "working"),
+            ("done", TabState::Done, "done"),
+            ("error", TabState::Error, "error"),
+            ("idle", TabState::Idle, "idle"),
+        ] {
+            let bytes = format!("\x1b]7501;state={report}\x07");
+            let events = feed(&mut s, bytes.as_bytes(), now);
+            assert_eq!(events, vec![SessionEvent::StateChanged(state)]);
+            assert_eq!(s.state(), state);
+            assert_eq!(s.tracker_state(), state);
+            assert_eq!(s.label().subtitle, subtitle);
+        }
+    }
+
+    #[test]
+    fn a_blocked_report_right_after_working_is_not_dropped() {
+        let mut s = quiet_session();
+        let now = Instant::now();
+        feed(&mut s, b"\x1b]7501;state=working\x07", now);
+        feed(&mut s, b"\x1b]7501;state=blocked\x07", now);
+        assert_eq!(s.state(), TabState::Waiting);
+    }
+
+    #[test]
+    fn a_working_report_never_goes_stale() {
+        let mut s = quiet_session();
+        let t0 = Instant::now();
+        feed(&mut s, b"\x1b]7501;state=working\x07", t0);
+        assert_eq!(s.tick(t0 + Duration::from_secs(601)), vec![]);
+        assert_eq!(s.state(), TabState::Working);
+    }
+
+    #[test]
+    fn osc_1338_is_ignored_while_a_program_reports() {
+        let mut s = quiet_session();
+        let now = Instant::now();
+        let old_waiting = b"\x1b]1338;state=waiting\x07";
+        feed(&mut s, old_waiting, now);
+        assert_eq!(s.state(), TabState::Waiting);
+        feed(&mut s, b"\x1b]7501;state=working\x07", now);
+        assert_eq!(feed(&mut s, old_waiting, now), vec![]);
+        assert_eq!(s.state(), TabState::Working);
+        feed(&mut s, b"\x1b]7501;state=clear\x07", now);
+        assert_eq!(s.state(), TabState::Active);
+        feed(&mut s, old_waiting, now);
+        assert_eq!(s.state(), TabState::Waiting);
+    }
+
+    #[test]
+    fn osc_1338_replaces_what_a_gone_program_left() {
+        let mut s = quiet_session();
+        let now = Instant::now();
+        feed(&mut s, b"\x1b]7501;state=done\x07\x1b]133;A\x07", now);
+        assert_eq!(s.state(), TabState::Done);
+        // Past the tracker's debounce window, which the marker started.
+        let later = now + Duration::from_secs(1);
+        let events = feed(&mut s, b"\x1b]1338;state=waiting\x07", later);
+        assert_eq!(events, vec![SessionEvent::StateChanged(TabState::Waiting)]);
+    }
+
+    #[test]
+    fn a_prompt_marker_ends_live_states() {
+        for (report, after_prompt) in [("working", TabState::Idle), ("done", TabState::Done)] {
+            let mut s = quiet_session();
+            let now = Instant::now();
+            let bytes = format!("\x1b]7501;state={report}\x07");
+            feed(&mut s, bytes.as_bytes(), now);
+            feed(&mut s, b"\x1b]133;A\x07", now);
+            assert_eq!(s.state(), after_prompt, "after {report}");
+        }
+    }
+
+    #[test]
+    fn a_full_reset_clears_the_status() {
+        let mut s = quiet_session();
+        let now = Instant::now();
+        feed(&mut s, b"\x1b]7501;state=done\x07", now);
+        let events = feed(&mut s, b"\x1bc", now);
+        assert_eq!(events, vec![SessionEvent::StateChanged(TabState::Active)]);
+        assert_eq!(s.state(), TabState::Active);
+    }
+
+    #[test]
+    fn a_dead_shell_keeps_only_results() {
+        let mut s = PtySession::spawn(
+            &[
+                "/bin/sh",
+                "-c",
+                "printf '\\033]7501;state=done:id=a\\007\\033]7501;state=working\\007'",
+            ],
+            TrackerConfig::default(),
+            1000,
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        let died = wait_until(Duration::from_secs(5), || {
+            seen.extend(s.poll(Instant::now()));
+            seen.contains(&SessionEvent::Died)
+        });
+        assert!(died, "child did not exit within 5s");
+        assert_eq!(
+            seen,
+            vec![
+                SessionEvent::StateChanged(TabState::Done),
+                SessionEvent::StateChanged(TabState::Working),
+                SessionEvent::StateChanged(TabState::Done),
+                SessionEvent::Died,
+            ]
+        );
+        assert_eq!(s.state(), TabState::Done);
+    }
+
+    #[test]
+    fn the_query_is_answered_with_the_fixed_reply() {
+        let expected: &[u8] =
+            b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+        let received = tempfile::NamedTempFile::new().unwrap();
+        let script = format!(
+            "stty raw -echo; printf '\\033]7501;?\\007'; head -c {} > \"$0\"",
+            expected.len()
+        );
+        let mut s = PtySession::spawn(
+            &["/bin/sh", "-c", &script, received.path().to_str().unwrap()],
+            TrackerConfig::default(),
+            1000,
+        )
+        .unwrap();
+        let mut reply = Vec::new();
+        let answered = wait_until(Duration::from_secs(10), || {
+            s.poll(Instant::now());
+            reply = std::fs::read(received.path()).unwrap();
+            reply.len() >= expected.len()
+        });
+        assert!(answered, "the child never got a whole reply: {reply:?}");
+        assert_eq!(reply, expected);
+    }
+
+    #[test]
+    fn a_flood_of_queries_does_not_fill_the_input_queue() {
+        // Raw mode matters: in line mode Linux discards excess input, which
+        // would hide replies piling up.
+        let mut s = wedged_session();
+        let queries = b"\x1b]7501;?\x07".repeat(10_000);
+        feed(&mut s, &queries, Instant::now());
+        assert!(
+            s.queued_input_bytes()
+                <= MOTION_QUEUE_WATERMARK + crate::session::program_status::QUERY_REPLY.len(),
+            "query replies piled up: {} bytes",
+            s.queued_input_bytes()
+        );
+        s.send_input(b"x").expect("typing must still be accepted");
+    }
+
+    #[test]
+    fn typing_clears_a_finished_result() {
+        let mut s = quiet_session();
+        feed(&mut s, b"\x1b]7501;state=done\x07", Instant::now());
+        assert_eq!(s.state(), TabState::Done);
+        assert!(s.note_user_input());
+        assert_ne!(s.state(), TabState::Done);
+        assert_eq!(s.label().subtitle, TabLabel::subtitle_for(s.state()));
+        assert!(!s.note_user_input());
+    }
+
+    #[test]
+    fn sending_input_is_not_an_acknowledgement() {
+        let mut s = quiet_session();
+        feed(&mut s, b"\x1b]7501;state=done\x07", Instant::now());
+        s.send_input(b"x").unwrap();
+        s.send_input_droppable(b"x").unwrap();
+        assert_eq!(s.state(), TabState::Done);
+    }
+
+    /// An interactive shell with job control, so that each command it runs
+    /// gets a foreground process group of its own.
+    ///
+    /// HISTFILE keeps it away from the history of whoever runs the tests:
+    /// without their bashrc, bash cuts that file to its default 500 lines.
+    fn job_control_session() -> PtySession {
+        let mut s = PtySession::spawn(
+            &[
+                "/usr/bin/env",
+                "HISTFILE=/dev/null",
+                "/bin/bash",
+                "--norc",
+                "--noprofile",
+            ],
+            TrackerConfig::default(),
+            1000,
+        )
+        .unwrap();
+        s.proc_check_interval = Duration::from_millis(50);
+        s
+    }
+
+    /// Poll and tick, as the App does, until `cond` holds or 5 s pass.
+    fn drive_until(s: &mut PtySession, mut cond: impl FnMut(&PtySession) -> bool) -> bool {
+        wait_until(Duration::from_secs(5), || {
+            s.poll(Instant::now());
+            s.tick(Instant::now());
+            cond(s)
+        })
+    }
+
+    fn shell_is_foreground(s: &PtySession) -> bool {
+        let shell = s.child_pid();
+        shell.and_then(crate::session::proc_watch::foreground_pgid) == shell
+    }
+
+    #[test]
+    fn a_killed_programs_working_state_clears_without_osc_133() {
+        let mut s = job_control_session();
+        s.send_input(b"sh -c 'printf \"\\033]7501;state=working\\007\"; read x; kill -9 $$'\n")
+            .unwrap();
+        assert!(drive_until(&mut s, |s| s.state() == TabState::Working));
+        s.send_input(b"\n").unwrap();
+        assert!(
+            drive_until(&mut s, |s| s.state() == TabState::Active),
+            "the killed program's state stayed: {:?}",
+            s.state()
+        );
+    }
+
+    #[test]
+    fn a_result_outlives_its_program() {
+        let mut s = job_control_session();
+        s.send_input(b"sh -c 'printf \"\\033]7501;state=done\\007\"; read x'\n")
+            .unwrap();
+        assert!(drive_until(&mut s, |s| s.state() == TabState::Done));
+        s.send_input(b"\n").unwrap();
+        assert!(
+            drive_until(&mut s, |s| shell_is_foreground(s) && !s.status.is_live()),
+            "the program's exit was never noticed"
+        );
+        for _ in 0..3 {
+            std::thread::sleep(s.proc_check_interval);
+            s.tick(Instant::now());
+        }
+        assert_eq!(s.state(), TabState::Done);
+    }
+
+    #[test]
+    fn the_heuristic_does_not_guess_about_a_program_that_reports() {
+        let mut s = job_control_session();
+        s.tools_list = vec!["sleep".to_string()];
+        s.set_tracker_config(TrackerConfig {
+            heuristic_silence: Duration::from_millis(200),
+            ..TrackerConfig::default()
+        });
+        s.send_input(
+            b"sh -c 'printf \"\\033]7501;state=working\\007\"; \
+              printf \"\\033]7501;state=clear\\007\"; read x; exec sleep 30'\n",
+        )
+        .unwrap();
+        let mut reported = false;
+        let cleared = wait_until(Duration::from_secs(5), || {
+            let working = SessionEvent::StateChanged(TabState::Working);
+            reported |= s.poll(Instant::now()).contains(&working);
+            s.tick(Instant::now());
+            reported && s.state() == TabState::Active
+        });
+        assert!(cleared, "the two reports were not seen: {:?}", s.state());
+        s.send_input(b"\n").unwrap();
+        assert!(drive_until(&mut s, |s| {
+            s.detected_ai_tool().as_deref() == Some("sleep")
+        }));
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end {
+            s.poll(Instant::now());
+            s.tick(Instant::now());
+            assert_eq!(s.state(), TabState::Active);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn a_listed_tool_replaces_a_leftover_result() {
+        let mut s = job_control_session();
+        s.tools_list = vec!["sleep".to_string()];
+        s.send_input(b"sh -c 'printf \"\\033]7501;state=done\\007\"; read x'\n")
+            .unwrap();
+        assert!(drive_until(&mut s, |s| s.state() == TabState::Done));
+        s.send_input(b"\n").unwrap();
+        assert!(
+            drive_until(&mut s, |s| shell_is_foreground(s) && !s.status.is_live()),
+            "the program's exit was never noticed"
+        );
+        s.send_input(b"sleep 30\n").unwrap();
+        assert!(
+            drive_until(&mut s, |s| s.state() != TabState::Done),
+            "the leftover result hid the listed tool"
+        );
+    }
+
+    #[test]
+    fn typing_clears_a_working_state_the_shell_itself_reported() {
+        let mut s = job_control_session();
+        s.send_input(b"printf '\\033]7501;state=working\\007'\n")
+            .unwrap();
+        assert!(drive_until(&mut s, |s| s.state() == TabState::Working));
+        s.note_user_input();
+        assert_ne!(s.state(), TabState::Working);
     }
 }

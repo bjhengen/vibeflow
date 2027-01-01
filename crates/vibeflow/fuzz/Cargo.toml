@@ -22,3 +22,10 @@ path = "fuzz_targets/osc_dispatch.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "program_status"
+path = "fuzz_targets/program_status.rs"
+test = false
+doc = false
+bench = false

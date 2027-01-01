@@ -1306,7 +1306,8 @@ impl WindowApp {
     fn handle_session_event(&mut self, idx: usize, ev: SessionEvent) {
         match ev {
             SessionEvent::StateChanged(state) => {
-                tracing::info!(tab = idx, state = ?state, "state changed");
+                // Debug, not info: terminal output can cause any number of these.
+                tracing::debug!(tab = idx, state = ?state, "state changed");
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -1906,6 +1907,7 @@ impl WindowApp {
                 config.colors.indicator_working,
                 config.colors.indicator_waiting,
                 config.colors.indicator_inactive,
+                config.colors.indicator_error,
             ]);
             r.set_cursor_blink_ms(config.cursor.blink_ms);
             r.set_font_priorities(&config.fonts.priority);
@@ -2577,10 +2579,17 @@ impl WindowApp {
                 {
                     tracing::trace!(?bytes, "key → pty bytes");
                     let active = self.app.active();
+                    let mut acknowledged = false;
                     if let Some(s) = self.app.tabs_mut().get_mut(active) {
                         s.selection.clear();
+                        acknowledged = s.note_user_input();
                         if let Err(e) = s.send_input(&bytes) {
                             tracing::warn!(error = %e, "send_input failed");
+                        }
+                    }
+                    if acknowledged {
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
                         }
                     }
                     // Stage 12: any input-producing key snaps to bottom of
@@ -4436,5 +4445,63 @@ mod tests {
             super::detached_window_position(source, 2),
             PhysicalPosition::new(164, 164)
         );
+    }
+
+    /// Records the level and target of every event on this thread.
+    struct Recorder(Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Recorder {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            let seen = (*meta.level(), meta.target().to_owned());
+            self.0.lock().unwrap().push(seen);
+        }
+    }
+
+    #[test]
+    fn state_changes_from_output_do_not_fill_the_log() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        const PAIRS: usize = 200;
+        let script = format!(
+            "i=0; while [ $i -lt {PAIRS} ]; do \
+             printf '\\033]7501;state=working\\007\\033]7501;state=idle\\007'; \
+             i=$((i+1)); done"
+        );
+        let mut window = WindowApp::new_for_test();
+        window.app.new_tab(&["/bin/sh", "-c", &script]).unwrap();
+
+        // With only one subscriber alive, `tracing` lets a thread that has
+        // none switch a callsite off for every thread. A second one stops that.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Recorder(Arc::clone(&seen)));
+        tracing::subscriber::with_default(subscriber, || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while window.app.tabs()[0].is_alive() {
+                assert!(Instant::now() < deadline, "the shell did not finish");
+                window.tick(Instant::now());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let seen = seen.lock().unwrap();
+        let changes = seen
+            .iter()
+            .filter(|(level, target)| {
+                *level == tracing::Level::DEBUG && target.ends_with("::window")
+            })
+            .count();
+        let loud = seen
+            .iter()
+            .filter(|(level, _)| *level <= tracing::Level::INFO)
+            .count();
+        // The one allowed is the warning that the shell has exited.
+        assert!(loud <= 1, "{loud} events at info or above");
+        assert!(changes >= 2 * PAIRS, "only {changes} state changes seen");
     }
 }

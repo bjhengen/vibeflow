@@ -21,6 +21,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use winit::window::Window;
 
+use crate::render::tabs::IndicatorPalette;
+
 fn build_selection_rects(
     selection: &crate::render::selection::SelectionTracker,
     term: &crate::session::SessionTerm,
@@ -117,9 +119,9 @@ pub struct Renderer {
     bell: crate::render::bell::BellFlash,
     /// Stage 9: configurable selection-rect color. Defaults to Stage 8's hardcoded value.
     selection_color: [f32; 4],
-    /// Stage 9: configurable indicator-stripe palette. Order: [active_done, working, waiting, inactive_idle].
+    /// Stage 9: configurable indicator-stripe palette. Order: [active_done, working, waiting, inactive_idle, error].
     /// `TabState::Active` always renders transparent (hardcoded).
-    indicator_colors: [[f32; 4]; 4],
+    indicator_colors: IndicatorPalette,
     /// #19: when `true` (default), a `Waiting` indicator pulses; when `false`
     /// it renders steady (no per-frame alpha change → no flicker-inducing
     /// full-surface repaint under VNC). Set by `apply_config` from `[ui]
@@ -257,6 +259,7 @@ impl Renderer {
                 defaults.colors.indicator_working,
                 defaults.colors.indicator_waiting,
                 defaults.colors.indicator_inactive,
+                defaults.colors.indicator_error,
             ],
             // Matches Ui::default(); `apply_config` overwrites from `[ui]`.
             indicator_pulse: true,
@@ -883,7 +886,7 @@ impl Renderer {
     }
 
     /// Update the indicator-stripe color palette (live).
-    pub fn set_indicator_colors(&mut self, c: [[f32; 4]; 4]) {
+    pub fn set_indicator_colors(&mut self, c: IndicatorPalette) {
         self.indicator_colors = c;
     }
 

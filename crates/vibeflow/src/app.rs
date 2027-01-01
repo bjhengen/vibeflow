@@ -333,7 +333,8 @@ impl App {
     ///
     /// Applies the same treatment the synchronous paste path used to: strip any
     /// embedded bracketed-paste end marker, and wrap in the bracketed-paste
-    /// markers when the target tab has that mode on. Returns
+    /// markers when the target tab has that mode on. A paste also
+    /// acknowledges a finished or failed result on that tab. Returns
     /// [`PasteOutcome::TabGone`] if the tab closed while the read was in
     /// flight; the text is dropped rather than delivered somewhere else.
     pub fn paste_into(&mut self, id: crate::session::TabId, text: &str) -> PasteOutcome {
@@ -345,6 +346,8 @@ impl App {
             .mode()
             .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
         let sanitised = crate::clipboard::sanitise_paste(text);
+        // The caller redraws after every delivery, so a change needs no report.
+        tab.note_user_input();
         if bracketed {
             let _ = tab.send_input(b"\x1b[200~");
             let _ = tab.send_input(sanitised.as_bytes());
@@ -616,6 +619,22 @@ mod tests {
             0,
             "no bytes should have leaked into the other tab"
         );
+    }
+
+    #[test]
+    fn a_paste_acknowledges_the_tab_it_lands_in() {
+        let mut app = App::new();
+        let first = deaf_tab(&mut app);
+        deaf_tab(&mut app);
+        for tab in app.tabs_mut() {
+            tab.feed_output(b"\x1b]7501;state=done\x07");
+            assert_eq!(tab.state(), TabState::Done);
+        }
+
+        assert_eq!(app.paste_into(first, "hello"), PasteOutcome::Delivered);
+
+        assert_ne!(app.tabs()[0].state(), TabState::Done);
+        assert_eq!(app.tabs()[1].state(), TabState::Done);
     }
 
     #[test]

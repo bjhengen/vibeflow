@@ -1,6 +1,7 @@
-//! Streaming OSC dispatcher — recognises OSC 1338 (vibeflow's AI protocol) and
-//! OSC 133 (shell-prompt integration), forwards everything else as pass-through
-//! bytes for the terminal grid.
+//! Streaming OSC dispatcher — recognises OSC 1338 (vibeflow's AI protocol),
+//! OSC 7501 (program status), OSC 133 (shell-prompt integration), window titles
+//! and OSC 52, and forwards everything else as pass-through bytes for the
+//! terminal grid.
 
 /// An OSC 133 "Terminal Integration" prompt marker.
 ///
@@ -40,6 +41,8 @@ fn parse_133_body(body: &str) -> Option<PromptMarker> {
 
 use vibeflow_protocol::Frame;
 
+use crate::session::program_status::{self, Message, Report};
+
 /// Maximum total length of a single OSC sequence (including `ESC ]` and the
 /// terminator). Sequences exceeding this are dropped on the floor.
 ///
@@ -56,6 +59,12 @@ pub enum DispatchEvent {
     AiState(Frame),
     /// An OSC 133 prompt marker was identified.
     Prompt(PromptMarker),
+    /// OSC 7501 asked whether program status reports are understood.
+    StatusQuery,
+    /// A valid OSC 7501 program status report.
+    StatusReport(Report),
+    /// `ESC c` (RIS) was seen. Its bytes are passed through just before.
+    FullReset,
     /// OSC 0 (set window+icon title) or OSC 2 (set window title only).
     /// Carries the title payload as UTF-8. Stage 9.
     SetTitle(String),
@@ -258,6 +267,13 @@ impl OscDispatcher {
                     // treat this second ESC as a fresh OSC-introducer candidate.
                     self.pass_buf.push(0x1B);
                     // state stays SeenEsc with this ESC pending
+                } else if b == b'c' {
+                    // RIS: the terminal gets the bytes, and the session is
+                    // told at this point in the stream.
+                    self.pass_buf.extend_from_slice(b"\x1bc");
+                    self.flush_pass(events);
+                    events.push(DispatchEvent::FullReset);
+                    self.state = ParseState::Plain;
                 } else {
                     // Not an OSC — restore ESC + this byte as plain bytes.
                     self.pass_buf.push(0x1B);
@@ -414,6 +430,11 @@ fn handle_osc(body: &[u8]) -> OscOutcome {
             Some(marker) => OscOutcome::Event(DispatchEvent::Prompt(marker)),
             None => OscOutcome::Drop,
         },
+        "7501" => match program_status::parse(params) {
+            Some(Message::Query) => OscOutcome::Event(DispatchEvent::StatusQuery),
+            Some(Message::Report(report)) => OscOutcome::Event(DispatchEvent::StatusReport(report)),
+            None => OscOutcome::Drop,
+        },
         "52" => match parse_52_body(params) {
             Osc52ParseOutcome::Write {
                 selection,
@@ -450,6 +471,7 @@ impl Default for OscDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::program_status::{ProgramState, Report};
 
     #[test]
     fn parse_133_prompt_start() {
@@ -1006,5 +1028,53 @@ mod tests {
             }
             other => panic!("expected Osc52Write, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn osc_7501_reports_and_queries_are_recognised() {
+        for terminator in [&b"\x07"[..], &b"\x1b\\"[..]] {
+            let mut d = OscDispatcher::new();
+            let report = [&b"\x1b]7501;state=working:id=a"[..], terminator].concat();
+            assert_eq!(
+                d.feed(&report),
+                vec![DispatchEvent::StatusReport(Report::Set {
+                    id: Some("a".to_owned()),
+                    state: ProgramState::Working,
+                })]
+            );
+            let query = [&b"\x1b]7501;?"[..], terminator].concat();
+            assert_eq!(d.feed(&query), vec![DispatchEvent::StatusQuery]);
+        }
+    }
+
+    #[test]
+    fn an_invalid_osc_7501_is_dropped() {
+        let mut d = OscDispatcher::new();
+        assert_eq!(d.feed(b"\x1b]7501;state=paused\x07"), vec![]);
+        // Everything after `7501;` is parsed, so the `;` voids the id.
+        assert_eq!(d.feed(b"\x1b]7501;state=working:id=a;b\x07"), vec![]);
+    }
+
+    #[test]
+    fn a_full_reset_is_noticed_and_still_forwarded() {
+        let expected = vec![
+            DispatchEvent::PassThrough(b"ab\x1bc".to_vec()),
+            DispatchEvent::FullReset,
+            DispatchEvent::PassThrough(b"de".to_vec()),
+        ];
+        let input = b"ab\x1bcde";
+        assert_eq!(OscDispatcher::new().feed(input), expected);
+
+        let mut d = OscDispatcher::new();
+        let mut joined: Vec<DispatchEvent> = Vec::new();
+        for event in input.iter().flat_map(|&b| d.feed(&[b])) {
+            match (joined.last_mut(), event) {
+                (Some(DispatchEvent::PassThrough(run)), DispatchEvent::PassThrough(next)) => {
+                    run.extend(next);
+                }
+                (_, event) => joined.push(event),
+            }
+        }
+        assert_eq!(joined, expected);
     }
 }

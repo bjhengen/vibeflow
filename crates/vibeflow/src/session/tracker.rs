@@ -23,6 +23,8 @@ pub enum TabState {
     Done,
     /// Shell at prompt, nothing running.
     Idle,
+    /// A tool failed and stopped. Only OSC 7501 reports this.
+    Error,
 }
 
 impl From<State> for TabState {
@@ -130,6 +132,11 @@ impl AiStateTracker {
             explicit_seen: false,
             last_explicit_at: None,
         }
+    }
+
+    /// Forget everything seen so far. The config is kept.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.config);
     }
 
     /// Current visual state.

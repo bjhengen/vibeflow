@@ -436,3 +436,16 @@ RUST_LOG=vibeflow=info ./target/debug/vibeflow
 - [ ] Put two windows side by side with their edges touching. Drag a tab from the left window straight across onto the first tab of the right window's bar: the marker appears as soon as the pointer is on that bar, and the tab joins. Then drag a tab across and back onto its own bar without letting go, and release: it only reorders.
 
 Note for the walk: a tab held just below the bar (less than one bar height under it) is still "in the bar" and only reorders. Pull further to take it off. Over another vibeflow window it is off the bar at once.
+
+## Program status (OSC 7501, #43)
+
+Needs Pi 1.5.0 or later and Claude Code 2.1.295 or later, each with its default settings. Do the walk on the display you normally use, including over VNC if that is how you work.
+
+- [ ] In a plain tab, start Pi and send a prompt: blue, then green and steady when it finishes. Switch away and back: still green. Type a letter: gray.
+- [ ] Quit Pi: the stripe goes away.
+- [ ] Start a long Pi run, then `kill -9` it from another tab: the blue goes away by itself.
+- [ ] In Claude Code, ask for something that needs permission: blue, amber and pulsing at the question, blue once you answer, green at the end.
+- [ ] Two Claude Code tabs, one finished and one at a permission question: you can tell them apart at a glance.
+- [ ] `printf '\033]7501;state=error\007'; sleep 5` shows red, clearly different from amber.
+- [ ] While Claude Code is working, suspend it with Ctrl+Z and resume with `fg`. Note what the tab shows.
+- [ ] A tool that does not speak the protocol still goes blue and amber as before.

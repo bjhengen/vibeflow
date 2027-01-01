@@ -2,6 +2,7 @@
 
 pub mod osc;
 pub(crate) mod proc_watch;
+pub mod program_status;
 pub mod pty;
 #[allow(clippy::module_inception)]
 pub mod session;
