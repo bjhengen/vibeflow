@@ -43,12 +43,12 @@ Three tiers, in priority order:
 ### Works with no setup
 
 - Claude Code 2.1.295 or later.
-- Pi 1.1.0 or later.
+- Pi 1.5.0 or later.
 - Any other program that speaks OSC 7501.
 
 This needs a vibeflow newer than 0.2.2, which until the next release means [building from source](#from-source). On 0.2.2 and earlier, a current Claude Code tab shows the Tier-3 heuristic's guess.
 
-A program that reports this way and is then killed does not leave its tab stuck: blue, amber or gray goes away by itself, also in a plain shell. Over SSH, vibeflow sees `ssh` as the running program, so a program killed on the remote machine can keep its colour until `ssh` exits, unless the remote shell sends OSC 133 prompt markers. vibeflow does not show the messages and titles that a program sends with a report.
+A program that reports this way and is then killed does not leave its tab stuck: blue, amber or gray goes away by itself, also in a plain shell. Over SSH, vibeflow sees `ssh` as the running program, so a program killed on the remote machine can keep its colour until `ssh` exits, unless the remote shell sends [OSC 133 prompt markers](#plain-shell-caveat). vibeflow does not show the messages and titles that a program sends with a report.
 
 ## Features (v0.1)
 
@@ -107,7 +107,7 @@ cargo build --release
 
 ## Quick start
 
-Launch `vibeflow`. If you use Claude Code 2.1.295 or later, or Pi 1.1.0 or later, there is nothing to set up: run `claude` or `pi` in a tab and the stripe follows it. (This needs a vibeflow newer than 0.2.2; for now, [build from source](#from-source).)
+Launch `vibeflow`. If you use Claude Code 2.1.295 or later, or Pi 1.5.0 or later, there is nothing to set up: run `claude` or `pi` in a tab and the stripe follows it. (This needs a vibeflow newer than 0.2.2; for now, [build from source](#from-source).)
 
 New tab: `Ctrl+Shift+T`. Cycle tabs: `Ctrl+Tab` / `Ctrl+Shift+Tab`.
 
@@ -139,7 +139,7 @@ For other tools (Codex, opencode, aider, …), the Tier-3 `/proc` heuristic is t
 
 ### Plain-shell caveat
 
-This applies to OSC 1338 only, for example from your own hooks or scripts. vibeflow is a faithful renderer of the signals it receives. A **bare shell** (no OSC 133 prompt-marker integration, no AI tool) emits no state signal — so a tab that OSC 1338 put in the **waiting** state (amber) can legitimately persist amber until the next OSC 1338 frame or until OSC 133 prompt markers are enabled in your `PS1`. This is the intended *"needs you, still unacknowledged"* semantics, not a stuck state. Bash users wanting prompt-driven recovery in plain shells should enable OSC 133 in their prompt; a typical addition:
+The amber case described here concerns OSC 1338 only, for example from your own hooks or scripts. The prompt markers below also help with OSC 7501 over SSH, when added to the remote shell. vibeflow is a faithful renderer of the signals it receives. A **bare shell** (no OSC 133 prompt-marker integration, no AI tool) emits no state signal — so a tab that OSC 1338 put in the **waiting** state (amber) can legitimately persist amber until the next OSC 1338 frame or until OSC 133 prompt markers are enabled in your `PS1`. This is the intended *"needs you, still unacknowledged"* semantics, not a stuck state. Bash users wanting prompt-driven recovery in plain shells should enable OSC 133 in their prompt; a typical addition:
 
 ```sh
 # In ~/.bashrc (after any other PS1 customisation)

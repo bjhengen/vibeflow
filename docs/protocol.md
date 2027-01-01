@@ -62,7 +62,7 @@ When both speak in the same tab, OSC 7501 wins:
 
 - While a program reports through OSC 7501, OSC 1338 frames in that tab are ignored, and the Tier 3 heuristic does not guess about that program.
 - The program's first report replaces whatever OSC 1338, prompt markers or the heuristic had put on the tab.
-- OSC 1338 frames are accepted again once the program has cleared its status or has exited. A finished or failed result left behind by a program that has exited gives way to the next frame.
+- OSC 1338 frames are accepted again once the program has cleared its status or has exited. Over SSH, or inside anything else with its own inner terminal, vibeflow cannot see that exit unless the shell there sends OSC 133 prompt markers. A finished or failed result left behind by a program that has exited gives way to the next frame.
 
 OSC 7501 adds an `error` state, shown as a red stripe, which OSC 1338 does not have. vibeflow does not show the messages and titles sent with a report.
 

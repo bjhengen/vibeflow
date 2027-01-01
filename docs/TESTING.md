@@ -439,7 +439,7 @@ Note for the walk: a tab held just below the bar (less than one bar height under
 
 ## Program status (OSC 7501, #43)
 
-Needs Pi 1.1.0 or later and Claude Code 2.1.295 or later, each with its default settings. Do the walk on the display you normally use, including over VNC if that is how you work.
+Needs Pi 1.5.0 or later and Claude Code 2.1.295 or later, each with its default settings. Do the walk on the display you normally use, including over VNC if that is how you work.
 
 - [ ] In a plain tab, start Pi and send a prompt: blue, then green and steady when it finishes. Switch away and back: still green. Type a letter: gray.
 - [ ] Quit Pi: the stripe goes away.

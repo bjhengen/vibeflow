@@ -87,12 +87,13 @@ verify the JSON is correctly structured and `which vibeflow-emit` resolves.
 
 ## Pi
 
-With Pi 1.1.0 or later there is nothing to install. Pi reports its state to
+With Pi 1.5.0 or later there is nothing to install. Pi reports its state to
 vibeflow by itself.
 
 To check, start `pi` in a vibeflow tab: the tab reads `idle`.
 
-Older versions of Pi get the Tier 3 guess described below.
+Pi 1.1.0 to 1.4 report too, but the tab loses its blue during a run, so update
+them. Versions before 1.1.0 get the Tier 3 guess described below.
 
 ## Other tools
 
