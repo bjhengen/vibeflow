@@ -119,7 +119,7 @@ pub struct Renderer {
     bell: crate::render::bell::BellFlash,
     /// Stage 9: configurable selection-rect color. Defaults to Stage 8's hardcoded value.
     selection_color: [f32; 4],
-    /// Stage 9: configurable indicator-stripe palette. Order: [active_done, working, waiting, inactive_idle].
+    /// Stage 9: configurable indicator-stripe palette. Order: [active_done, working, waiting, inactive_idle, error].
     /// `TabState::Active` always renders transparent (hardcoded).
     indicator_colors: IndicatorPalette,
     /// #19: when `true` (default), a `Waiting` indicator pulses; when `false`
