@@ -351,7 +351,7 @@ mod tests {
         assert!(max > 0.95, "expected max near 1.0, got {}", max);
     }
 
-    fn default_palette() -> [[f32; 4]; 4] {
+    fn default_palette() -> IndicatorPalette {
         [
             [
                 0x5f as f32 / 255.0,
@@ -377,7 +377,15 @@ mod tests {
                 0x4f as f32 / 255.0,
                 1.0,
             ],
+            [1.0, 0.3, 0.3, 1.0],
         ]
+    }
+
+    #[test]
+    fn error_has_its_own_steady_colour() {
+        let p = default_palette();
+        assert_eq!(indicator_color(TabState::Error, &p), p[4]);
+        assert_eq!(subtitle_color(TabState::Error, [0.0; 4], &p), p[4]);
     }
 
     #[test]
@@ -706,25 +714,31 @@ impl TabBarPipeline {
     }
 }
 
+/// Indicator colours, in the order
+/// `[done, working, waiting, idle, error]`.
+pub type IndicatorPalette = [[f32; 4]; 5];
+
 /// Notice-indicator colors. Palette maps TabState to colors as follows:
 /// - `TabState::Active` always returns transparent (hardcoded).
 /// - `TabState::Done` → `palette[0]` (active/success — green by default).
 /// - `TabState::Working` → `palette[1]` (blue by default).
 /// - `TabState::Waiting` → `palette[2]` (amber by default).
 /// - `TabState::Idle` → `palette[3]` (gray by default).
-fn indicator_color(state: TabState, palette: &[[f32; 4]; 4]) -> [f32; 4] {
+/// - `TabState::Error` → `palette[4]` (red by default).
+fn indicator_color(state: TabState, palette: &IndicatorPalette) -> [f32; 4] {
     match state {
         TabState::Active => [0.0, 0.0, 0.0, 0.0],
         TabState::Done => palette[0],
         TabState::Working => palette[1],
         TabState::Waiting => palette[2],
         TabState::Idle => palette[3],
+        TabState::Error => palette[4],
     }
 }
 
 /// Subtitle text color: tracker-state-tinted for non-`Active` states,
 /// falls back to the title fg for `Active`.
-fn subtitle_color(state: TabState, fallback_fg: [f32; 4], palette: &[[f32; 4]; 4]) -> [f32; 4] {
+fn subtitle_color(state: TabState, fallback_fg: [f32; 4], palette: &IndicatorPalette) -> [f32; 4] {
     let mut c = indicator_color(state, palette);
     if c[3] == 0.0 {
         return fallback_fg;
@@ -889,7 +903,7 @@ impl TabBarRenderer {
         &self,
         app: &App,
         layout: &TabBarLayout,
-        palette: &[[f32; 4]; 4],
+        palette: &IndicatorPalette,
         rename_state: Option<&RenameInputState>,
         cell_metrics: (u32, u32),
         cursor_blink: &crate::render::cursor::CursorBlink,
@@ -1031,7 +1045,7 @@ impl TabBarRenderer {
         app: &App,
         layout: &TabBarLayout,
         text_engine: &mut crate::render::text_engine::TextEngine,
-        palette: &[[f32; 4]; 4],
+        palette: &IndicatorPalette,
         rename_state: Option<&RenameInputState>,
         visual: TabDragVisual,
     ) -> Vec<crate::render::quad::QuadInstance> {

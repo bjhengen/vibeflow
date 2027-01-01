@@ -54,6 +54,7 @@ pub struct ColorsSection {
     pub indicator_working: Option<String>,
     pub indicator_waiting: Option<String>,
     pub indicator_inactive: Option<String>,
+    pub indicator_error: Option<String>,
     pub menu_bg: Option<String>,
     pub menu_border: Option<String>,
     pub menu_text: Option<String>,

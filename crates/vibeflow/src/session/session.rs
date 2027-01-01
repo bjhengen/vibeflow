@@ -156,6 +156,7 @@ impl TabLabel {
             TabState::Waiting => "waiting",
             TabState::Done => "done",
             TabState::Idle => "idle",
+            TabState::Error => "error",
         }
     }
 
@@ -2194,7 +2195,7 @@ mod tests {
         );
     }
 
-    /// `TabLabel::subtitle_for` must map all five `TabState` variants to the
+    /// `TabLabel::subtitle_for` must map all six `TabState` variants to the
     /// expected word. Direct unit test of the extracted mapping function.
     #[test]
     fn refresh_subtitle_maps_all_states() {
@@ -2203,6 +2204,7 @@ mod tests {
         assert_eq!(TabLabel::subtitle_for(TabState::Waiting), "waiting");
         assert_eq!(TabLabel::subtitle_for(TabState::Done), "done");
         assert_eq!(TabLabel::subtitle_for(TabState::Idle), "idle");
+        assert_eq!(TabLabel::subtitle_for(TabState::Error), "error");
 
         // Integration: drive a state change through refresh_default_subtitle and
         // confirm the label's subtitle field is updated.

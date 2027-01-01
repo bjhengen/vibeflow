@@ -1906,6 +1906,7 @@ impl WindowApp {
                 config.colors.indicator_working,
                 config.colors.indicator_waiting,
                 config.colors.indicator_inactive,
+                config.colors.indicator_error,
             ]);
             r.set_cursor_blink_ms(config.cursor.blink_ms);
             r.set_font_priorities(&config.fonts.priority);

@@ -23,6 +23,8 @@ pub enum TabState {
     Done,
     /// Shell at prompt, nothing running.
     Idle,
+    /// A tool failed and stopped. Only OSC 7501 reports this.
+    Error,
 }
 
 impl From<State> for TabState {
