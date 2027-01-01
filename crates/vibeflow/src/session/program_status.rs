@@ -161,7 +161,8 @@ struct Record {
 ///   the program has ended: only done and error are kept.
 /// - `Shell`: the shell's group, so the command was not in the foreground yet
 ///   or has already left. The records pass to the next group seen.
-/// - `Unknown`: the group could not be read, so nothing is seen to leave.
+/// - `Unknown`: the group could not be read and no earlier one is held, so
+///   nothing is seen to leave.
 /// - `Gone`: the program ended. What is left is replaced by the next `Set`.
 ///
 /// Typing turns done and error into idle for `Program` and `Unknown`, and
@@ -208,7 +209,11 @@ impl StatusStore {
                     self.records.clear();
                 }
                 self.holder = match foreground {
-                    None => Holder::Unknown,
+                    // Forgetting a known holder would leave its records for ever.
+                    None => match self.holder {
+                        known @ (Holder::Program(_) | Holder::Shell(_)) => known,
+                        Holder::Unknown | Holder::Gone => Holder::Unknown,
+                    },
                     Some(g) if Some(g) == shell => Holder::Shell(g),
                     Some(g) => Holder::Program(g),
                 };
@@ -579,7 +584,7 @@ mod tests {
     #[test]
     fn without_a_root_the_most_active_record_shows() {
         let mut store = StatusStore::default();
-        for (id, state) in [("w", Working), ("i", Idle), ("e", Error), ("d", Done)] {
+        for (id, state) in [("w", Working), ("e", Error), ("d", Done), ("i", Idle)] {
             send(&mut store, Some(id), state, PI);
         }
         for (id, shown) in [
@@ -692,9 +697,11 @@ mod tests {
             assert!(store.is_live(), "{state:?}");
         }
 
-        let mut store = with_root(Working, PI);
-        store.user_input();
-        assert_eq!(store.tab_state(), Some(TabState::Working));
+        for (state, shown) in [(Working, TabState::Working), (Blocked, TabState::Waiting)] {
+            let mut store = with_root(state, PI);
+            store.user_input();
+            assert_eq!(store.tab_state(), Some(shown), "{state:?}");
+        }
 
         let mut store = with_root(Done, PI);
         store.foreground_is(Some(SHELL));
@@ -710,6 +717,7 @@ mod tests {
         store.foreground_is(Some(SHELL));
         store.foreground_is(Some(OTHER));
         assert_eq!(store.tab_state(), Some(TabState::Working));
+        assert!(store.watches_foreground());
         store.foreground_is(Some(SHELL));
         assert_eq!(store.tab_state(), None);
 
@@ -799,6 +807,27 @@ mod tests {
         assert!(!store.is_live());
         // The program is still running, and it reports for itself.
         assert!(store.heuristic_muted());
+    }
+
+    #[test]
+    fn an_unreadable_foreground_does_not_forget_the_program() {
+        let working = Report::Set {
+            id: None,
+            state: Working,
+        };
+        for unreadable in [None, Some(0)] {
+            let mut store = with_root(Working, PI);
+            store.apply(working.clone(), unreadable, Some(SHELL));
+            store.foreground_is(Some(SHELL));
+            assert_eq!(store.tab_state(), None, "{unreadable:?}");
+        }
+
+        // A program that has left is not remembered.
+        let mut store = with_root(Done, PI);
+        store.foreground_is(Some(SHELL));
+        store.apply(working, None, Some(SHELL));
+        assert_eq!(store.tab_state(), Some(TabState::Working));
+        assert!(store.is_live());
     }
 
     #[test]
