@@ -635,8 +635,9 @@ impl PtySession {
                     self.status.apply(report, foreground, shell);
                 }
                 DispatchEvent::StatusQuery => {
-                    // A failed write shows on the next keystroke, and a full
-                    // queue has already been logged.
+                    // A failed write shows on the next keystroke. A dropped
+                    // reply is acceptable, because the program is not reading
+                    // its input.
                     let _ = self.enqueue(QUERY_REPLY, InputPriority::Droppable);
                 }
                 DispatchEvent::FullReset => self.status.reset(),
@@ -812,6 +813,14 @@ impl PtySession {
         };
         if due {
             self.last_proc_check = Some(now);
+            // A killed program cannot say that it stopped, and a plain shell
+            // sends no prompt marker, so look at who is in the foreground.
+            if self.status.watches_foreground() {
+                let foreground = self
+                    .child_pid()
+                    .and_then(crate::session::proc_watch::foreground_pgid);
+                self.status.foreground_is(foreground);
+            }
             // Only read /proc and update the heuristic when there are tools to
             // match; an empty list means the feature is unconfigured, so we
             // leave the heuristic flag untouched (allows set_heuristic_active
@@ -829,7 +838,9 @@ impl PtySession {
                 let matched_name: Option<String> = candidates
                     .into_iter()
                     .find(|name| self.tools_list.iter().any(|t| t == name));
-                let matched = matched_name.is_some();
+                // A program that reports its state needs no guessing, but is
+                // still named for the confirm-on-close dialog.
+                let matched = matched_name.is_some() && !self.status.heuristic_muted();
                 self.detected_ai_tool = matched_name;
                 let was_armed = self.heuristic_was_active;
                 // Change C (#7): the active→inactive edge clears a Tier-3 Waiting
@@ -841,6 +852,8 @@ impl PtySession {
                 // for the silence guard. Real subsequent output bytes will refresh
                 // the baseline; pure silence lets the heuristic-silence timer fire.
                 if matched && !was_armed {
+                    // A result left on the tab would hide the new tool.
+                    self.status.yield_leftovers();
                     self.tracker
                         .on_input(crate::session::tracker::TrackerInput::OutputObserved, now);
                 }
@@ -2977,5 +2990,117 @@ mod tests {
             s.queued_input_bytes()
         );
         s.send_input(b"x").expect("typing must still be accepted");
+    }
+
+    /// An interactive shell with job control, so that each command it runs
+    /// gets a foreground process group of its own.
+    fn job_control_session() -> PtySession {
+        let mut s = PtySession::spawn(
+            &["/bin/bash", "--norc", "--noprofile"],
+            TrackerConfig::default(),
+            1000,
+        )
+        .unwrap();
+        s.proc_check_interval = Duration::from_millis(50);
+        s
+    }
+
+    /// Poll and tick, as the App does, until `cond` holds or 5 s pass.
+    fn drive_until(s: &mut PtySession, mut cond: impl FnMut(&PtySession) -> bool) -> bool {
+        wait_until(Duration::from_secs(5), || {
+            s.poll(Instant::now());
+            s.tick(Instant::now());
+            cond(s)
+        })
+    }
+
+    fn shell_is_foreground(s: &PtySession) -> bool {
+        let shell = s.child_pid();
+        shell.and_then(crate::session::proc_watch::foreground_pgid) == shell
+    }
+
+    #[test]
+    fn a_killed_programs_working_state_clears_without_osc_133() {
+        let mut s = job_control_session();
+        s.send_input(b"sh -c 'printf \"\\033]7501;state=working\\007\"; read x; kill -9 $$'\n")
+            .unwrap();
+        assert!(drive_until(&mut s, |s| s.state() == TabState::Working));
+        s.send_input(b"\n").unwrap();
+        assert!(
+            drive_until(&mut s, |s| s.state() == TabState::Active),
+            "the killed program's state stayed: {:?}",
+            s.state()
+        );
+    }
+
+    #[test]
+    fn a_result_outlives_its_program() {
+        let mut s = job_control_session();
+        s.send_input(b"sh -c 'printf \"\\033]7501;state=done\\007\"; read x'\n")
+            .unwrap();
+        assert!(drive_until(&mut s, |s| s.state() == TabState::Done));
+        s.send_input(b"\n").unwrap();
+        assert!(
+            drive_until(&mut s, |s| shell_is_foreground(s) && !s.status.is_live()),
+            "the program's exit was never noticed"
+        );
+        for _ in 0..3 {
+            std::thread::sleep(s.proc_check_interval);
+            s.tick(Instant::now());
+        }
+        assert_eq!(s.state(), TabState::Done);
+    }
+
+    #[test]
+    fn the_heuristic_does_not_guess_about_a_program_that_reports() {
+        let mut s = job_control_session();
+        s.tools_list = vec!["sleep".to_string()];
+        s.set_tracker_config(TrackerConfig {
+            heuristic_silence: Duration::from_millis(200),
+            ..TrackerConfig::default()
+        });
+        s.send_input(
+            b"sh -c 'printf \"\\033]7501;state=working\\007\"; \
+              printf \"\\033]7501;state=clear\\007\"; read x; exec sleep 30'\n",
+        )
+        .unwrap();
+        let mut reported = false;
+        let cleared = wait_until(Duration::from_secs(5), || {
+            let working = SessionEvent::StateChanged(TabState::Working);
+            reported |= s.poll(Instant::now()).contains(&working);
+            s.tick(Instant::now());
+            reported && s.state() == TabState::Active
+        });
+        assert!(cleared, "the two reports were not seen: {:?}", s.state());
+        s.send_input(b"\n").unwrap();
+        assert!(drive_until(&mut s, |s| {
+            s.detected_ai_tool().as_deref() == Some("sleep")
+        }));
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end {
+            s.poll(Instant::now());
+            s.tick(Instant::now());
+            assert_eq!(s.state(), TabState::Active);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn a_listed_tool_replaces_a_leftover_result() {
+        let mut s = job_control_session();
+        s.tools_list = vec!["sleep".to_string()];
+        s.send_input(b"sh -c 'printf \"\\033]7501;state=done\\007\"; read x'\n")
+            .unwrap();
+        assert!(drive_until(&mut s, |s| s.state() == TabState::Done));
+        s.send_input(b"\n").unwrap();
+        assert!(
+            drive_until(&mut s, |s| shell_is_foreground(s) && !s.status.is_live()),
+            "the program's exit was never noticed"
+        );
+        s.send_input(b"sleep 30\n").unwrap();
+        assert!(
+            drive_until(&mut s, |s| s.state() != TabState::Done),
+            "the leftover result hid the listed tool"
+        );
     }
 }
