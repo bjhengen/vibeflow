@@ -2578,10 +2578,17 @@ impl WindowApp {
                 {
                     tracing::trace!(?bytes, "key → pty bytes");
                     let active = self.app.active();
+                    let mut acknowledged = false;
                     if let Some(s) = self.app.tabs_mut().get_mut(active) {
                         s.selection.clear();
+                        acknowledged = s.note_user_input();
                         if let Err(e) = s.send_input(&bytes) {
                             tracing::warn!(error = %e, "send_input failed");
+                        }
+                    }
+                    if acknowledged {
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
                         }
                     }
                     // Stage 12: any input-producing key snaps to bottom of

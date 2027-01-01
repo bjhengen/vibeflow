@@ -534,6 +534,19 @@ impl PtySession {
         self.label.subtitle = TabLabel::subtitle_for(self.state()).to_string();
     }
 
+    /// The person typed or pasted into this tab, so a finished or failed
+    /// result has been seen. Returns whether [`Self::state`] changed, which
+    /// needs a redraw.
+    ///
+    /// Not part of [`Self::send_input`]: mouse reports, wheel events and query
+    /// replies go through there too, and none of them acknowledges a result.
+    pub fn note_user_input(&mut self) -> bool {
+        let before = self.state();
+        self.status.user_input();
+        self.refresh_default_subtitle();
+        self.state() != before
+    }
+
     /// If the tab's state is no longer `before`, refresh the subtitle and push
     /// a [`SessionEvent::StateChanged`].
     fn report_state_change(&mut self, before: TabState, events: &mut Vec<SessionEvent>) {
@@ -780,6 +793,12 @@ impl PtySession {
     /// error — it returns `Ok(())`.
     pub fn send_input_droppable(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.enqueue(bytes, InputPriority::Droppable)
+    }
+
+    /// Handle `bytes` as if the child had printed them (test-only).
+    #[cfg(test)]
+    pub(crate) fn feed_output(&mut self, bytes: &[u8]) {
+        self.process_chunk(bytes, Instant::now(), &mut Vec::new());
     }
 
     /// #31: bytes queued for the writer thread and not yet written
@@ -2990,6 +3009,26 @@ mod tests {
             s.queued_input_bytes()
         );
         s.send_input(b"x").expect("typing must still be accepted");
+    }
+
+    #[test]
+    fn typing_clears_a_finished_result() {
+        let mut s = quiet_session();
+        feed(&mut s, b"\x1b]7501;state=done\x07", Instant::now());
+        assert_eq!(s.state(), TabState::Done);
+        assert!(s.note_user_input());
+        assert_ne!(s.state(), TabState::Done);
+        assert_eq!(s.label().subtitle, TabLabel::subtitle_for(s.state()));
+        assert!(!s.note_user_input());
+    }
+
+    #[test]
+    fn sending_input_is_not_an_acknowledgement() {
+        let mut s = quiet_session();
+        feed(&mut s, b"\x1b]7501;state=done\x07", Instant::now());
+        s.send_input(b"x").unwrap();
+        s.send_input_droppable(b"x").unwrap();
+        assert_eq!(s.state(), TabState::Done);
     }
 
     /// An interactive shell with job control, so that each command it runs
