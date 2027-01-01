@@ -2,6 +2,11 @@
 
 This directory ships drop-in integration files for popular AI coding tools.
 
+Where this page says Claude Code or Pi needs nothing installed, that takes a
+vibeflow newer than 0.2.2, which until the next release means
+[building from source](../README.md#from-source). On 0.2.2 and earlier, a
+current Claude Code tab shows the Tier 3 heuristic's guess.
+
 ## Claude Code (`claude-code-hooks.json`)
 
 **Check your version first** (`claude --version`):

@@ -46,6 +46,8 @@ Three tiers, in priority order:
 - Pi 1.1.0 or later.
 - Any other program that speaks OSC 7501.
 
+This needs a vibeflow newer than 0.2.2, which until the next release means [building from source](#from-source). On 0.2.2 and earlier, a current Claude Code tab shows the Tier-3 heuristic's guess.
+
 A program that reports this way and is then killed does not leave its tab stuck: blue, amber or gray goes away by itself, also in a plain shell. Over SSH, vibeflow sees `ssh` as the running program, so a program killed on the remote machine can keep its colour until `ssh` exits, unless the remote shell sends OSC 133 prompt markers. vibeflow does not show the messages and titles that a program sends with a report.
 
 ## Features (v0.1)
@@ -105,7 +107,7 @@ cargo build --release
 
 ## Quick start
 
-Launch `vibeflow`. If you use Claude Code 2.1.295 or later, or Pi 1.1.0 or later, there is nothing to set up: run `claude` or `pi` in a tab and the stripe follows it.
+Launch `vibeflow`. If you use Claude Code 2.1.295 or later, or Pi 1.1.0 or later, there is nothing to set up: run `claude` or `pi` in a tab and the stripe follows it. (This needs a vibeflow newer than 0.2.2; for now, [build from source](#from-source).)
 
 New tab: `Ctrl+Shift+T`. Cycle tabs: `Ctrl+Tab` / `Ctrl+Shift+Tab`.
 
