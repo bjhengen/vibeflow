@@ -77,6 +77,10 @@ jobs:
         working-directory: crates/vibeflow
         run: cargo +nightly fuzz run osc_dispatch -- -max_total_time=60
 
+      - name: Run program_status fuzzer for 60s
+        working-directory: crates/vibeflow
+        run: cargo +nightly fuzz run program_status -- -max_total_time=60
+
   npm:
     name: npm (vibeflow-protocol)
     runs-on: ubuntu-latest
